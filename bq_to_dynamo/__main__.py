@@ -1,11 +1,14 @@
 import logging
+import time
+from contextlib import contextmanager
 from queue import Queue
+from sys import stdout
 from threading import Thread
 
 from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn
+from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
 logging.basicConfig(level=logging.INFO)
@@ -13,13 +16,40 @@ logger = logging.getLogger("bq_to_dynamo.runner")
 logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
 
 import rich_click as click
-from tenacity import sleep
 
 from .app import QUEUE_MAX_SIZE, BigQueryReader, WritersPool, TransferProgress
-from .transfer_config import read_transfer_config
+from .transfer_config import read_transfer_config, resolve_transform_fn
 
 
-class ProgressMonitor:
+class LoggingProgressMonitor:
+    def __init__(self, stats: TransferProgress, writers: WritersPool):
+        self.stats = stats
+        self.writers = writers
+        self.last_update_time = 0.0
+
+    def update(self):
+        if (time.monotonic() - self.last_update_time) < 10:  # Update once in 10 seconds
+            return
+
+        self.last_update_time = time.monotonic()
+        extra_info = {
+            "writers": 0,
+            "written": 0,
+            "sent": 0,
+            "throttled_batch_writes": 0,
+        }
+        for consumer in self.writers.progress:
+            extra_info["writers"] += 1
+            extra_info["written"] += consumer.rows_written
+            extra_info["sent"] += consumer.rows_processed
+            extra_info["throttled_batch_writes"] += consumer.throttled_writes
+        logger.info(
+            f"Rows read: {self.stats.rows_read}, Speed: {self.stats.speed:.2f} rows/sec",
+            extra=extra_info,
+        )
+
+
+class RichProgressMonitor:
     def __init__(self, stats: TransferProgress, writers: WritersPool):
         self.stats = stats
         self.writers = writers
@@ -36,6 +66,7 @@ class ProgressMonitor:
             "•",
             TextColumn("{task.completed}/{task.total} rows"),
             TimeElapsedColumn(),
+            TimeRemainingColumn(),
             expand=True,
         )
         self.overall_task = overall_progress.add_task(
@@ -49,18 +80,18 @@ class ProgressMonitor:
 
     def _render_workers(self):
         thread_table = Table(title="Threads", show_header=True, header_style="bold magenta")
-        thread_table.add_column("Thread")
-        thread_table.add_column("Speed (rows/sec)")
+        thread_table.add_column("Writer")
+        thread_table.add_column("State")
         thread_table.add_column("Written")
         thread_table.add_column("Sent")
         thread_table.add_column("Throttled")
         thread_table.add_column("Throttled (batch requests)")
         for i, consumer in enumerate(self.writers.progress):
             thread_table.add_row(f"Thread {i + 1}",
-                                 f"{consumer.speed:.2f}",
+                                 f"{consumer.state}",
                                  f"{consumer.rows_written}",
                                  f"{consumer.rows_processed}",
-                                 f"{consumer.rows_unprocessed}",
+                                 f"{consumer.rows_processed - consumer.rows_written}",
                                  f"{consumer.throttled_writes}")
         return thread_table
 
@@ -70,17 +101,29 @@ class ProgressMonitor:
         self.layout["threads"].update(self._render_workers())
 
 
+@contextmanager
+def progress_monitor(stats: TransferProgress, writers: WritersPool):
+    if stdout.isatty():
+        monitor = RichProgressMonitor(stats, writers)
+        with Live(monitor.layout, refresh_per_second=1, screen=True):
+            yield monitor
+    else:
+        monitor = LoggingProgressMonitor(stats, writers)
+        yield monitor
+
+
 @click.command()
 @click.argument("transfer_config_path", type=click.Path(exists=True, dir_okay=False))
 def main(transfer_config_path):
     transfer_config = read_transfer_config(transfer_config_path)
+    row_transform_fn = resolve_transform_fn(transfer_config)
 
     stats = TransferProgress()
     # Shared queue for all threads, with rows received from BigQuery
     rows_queue = Queue(maxsize=QUEUE_MAX_SIZE)
 
     reader = BigQueryReader(transfer_config.source, stats)
-    writers = WritersPool(rows_queue, transfer_config.destination, stats)
+    writers = WritersPool(rows_queue, transfer_config.destination, row_transform_fn, stats)
 
     logger.info("Preparing the source table...")
     bq_source_table = reader.prepare_results()
@@ -93,13 +136,12 @@ def main(transfer_config_path):
     writers.start()
 
     logger.info("Starting transfer...")
-    sleep(1)  # Give some time writer threads to start
+    time.sleep(1)  # Give some time to writer threads to start
 
     try:
-        monitor = ProgressMonitor(stats, writers)
-        with Live(monitor.layout, refresh_per_second=1, screen=True):
+        with progress_monitor(stats, writers) as monitor:
             while writers.is_alive() and reader_thread.is_alive():
-                sleep(0.5)
+                time.sleep(0.5)
                 monitor.update()
     except KeyboardInterrupt:
         logger.info("Aborted, shutting down gracefully")

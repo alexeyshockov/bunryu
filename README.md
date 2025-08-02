@@ -15,3 +15,8 @@ uv run -m bq_to_dynamo sample_transfer.yaml
 ```
 
 ![Sample run](screenshot_sample_run.png)
+
+## Roadmap
+
+- [ ] Docker image
+- [ ] Airflow task example

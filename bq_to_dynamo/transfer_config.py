@@ -1,12 +1,15 @@
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel
 
+from .transform.dynamo import encode_for_dynamo
+
 
 class Destination(BaseModel):
     table_arn: str
-    # primary_key: str
 
 
 # TODO Validate later that only one of {table, query} is set
@@ -19,6 +22,7 @@ class Source(BaseModel):
 class Transfer(BaseModel):
     destination: Destination
     source: Source
+    transform: dict[str, Any] | None = None
 
 
 def read_transfer_config(file_path: Path | str) -> Transfer:
@@ -26,3 +30,28 @@ def read_transfer_config(file_path: Path | str) -> Transfer:
     config = yaml.safe_load(file_content)
     transfer = Transfer(**config)
     return transfer
+
+
+def resolve_transform_fn(config: Transfer) -> Callable[[dict], dict]:
+    if config.transform is None:
+        return encode_for_dynamo
+
+    transformers = []
+    for tf_type, tf_config in config.transform.items():
+        match tf_type:
+            case "feast":
+                from .transform.feast import FeastTransformer
+                transformers.append(FeastTransformer(tf_config).encode_row)
+            case "vfd_re_encode":
+                from .transform.vfd_re_encode import re_encode_row
+                transformers.append(re_encode_row)
+            case _:
+                raise ValueError(f"Unsupported transformer type: {tf_type}")
+    transformers.append(encode_for_dynamo)
+
+    def transform_fn(row: dict) -> dict:
+        for transformer in transformers:
+            row = transformer(row)
+        return row
+
+    return transform_fn
