@@ -1,53 +1,69 @@
+from __future__ import annotations
+
 import dataclasses as dc
 import logging
+import multiprocessing as mp
 import time
+from abc import ABC
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
-from queue import Queue, ShutDown
-from threading import Thread
-from typing import cast, TYPE_CHECKING, Literal
+from threading import Thread, Event
+from typing import TYPE_CHECKING, Literal, Any
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from google.cloud import bigquery
+from google.cloud.bigquery_storage_v1 import BigQueryReadClient
+from google.cloud.bigquery_storage_v1.types import DataFormat
+from google.cloud.bigquery_storage_v1.types import ReadSession
 from tenacity import wait_exponential_jitter, stop_after_delay, retry_if_exception, Retrying
 
-from .transfer_config import Destination, Source
+from .transfer_config import Destination, Source, Transfer, resolve_transform_fn
+from .utils import WorkerThread, any_threads_alive
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb import DynamoDBClient as CoreDynamoDBClient
 
 logger = logging.getLogger("bq_to_dynamo")
 
-QUEUE_MAX_SIZE = 1_000  # Shared input queue for DynamoDB writers
-BQ_PAGE_SIZE = 10_000
-
-THREAD_POOL_START_SIZE = 3
-THREAD_POOL_MAX_SIZE = 30
-THREAD_POOL_STABILISATION_WINDOW = 15  # Seconds, to wait after a new thread is added to the pool
-WRITER_MAX_BATCH_SIZE = 25  # As per AWS docs: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_BatchWriteItem.html
-
 PROGRESS_SPAN_DURATION = 60  # Seconds, how often to recreate a new progress span
-PROGRESS_SPAN_HISTORY_SIZE = 5  # Number of last spans to keep in memory
+PROGRESS_SPAN_HISTORY_SIZE = 3  # Number of last spans to keep in memory
+
+BQ_READERS_MAX_SIZE = 10  # Max number of BigQuery reader threads to run in parallel
+
+WORKER_POOL_STABILISATION_WINDOW = PROGRESS_SPAN_DURATION / 2  # Seconds, to wait before adding more DynamoDB writers
 
 RETRY_STOP_AFTER = 3 * PROGRESS_SPAN_DURATION  # Seconds
-RETRY_MAX_WAIT = PROGRESS_SPAN_DURATION / 2  # Seconds, max wait time for retrying a throttling error
+RETRY_WAIT_INIT = 3  # Seconds, initial wait time for retrying a throttling error
+RETRY_WAIT_MAX = PROGRESS_SPAN_DURATION / 2  # Seconds, max wait time for retrying a throttling error
 
 THROTTLING_ERRORS = [
     "ProvisionedThroughputExceededException",
     "ThrottlingException",
     "RequestLimitExceeded",
+    "InternalServerError",
 ]
 
 AWS_CONNECTION_PARAMS = Config(
-    max_pool_connections=THREAD_POOL_MAX_SIZE,
+    # As we create a new client for each worker, it doesn't matter
+    # max_pool_connections=WRITER_POOL_MAX_SIZE,
     retries={  # type: ignore
         "max_attempts": 0,  # We will retry manually, with exponential backoff
         "mode": "standard"
     }
 )
+
+BqRow = Mapping[str, Any]
+
+
+def can_scale_up(progress: TransferProgress) -> bool:
+    if any(w.state == "WAITING" for w in progress.writers):
+        return False  # Throttling is happening, wait
+    if progress.failure_rate > 0.1:
+        return False  # More than 10% of rows were not processed (throttled), wait
+    return True
 
 
 # Open a new session every time (when a worker starts), to avoid ExpiredTokenException error
@@ -55,8 +71,13 @@ def create_aws_session() -> boto3.session.Session:
     return boto3.session.Session()
 
 
+# BQ client is thread-safe, see https://github.com/googleapis/python-bigquery/pull/132/files
 def create_bq_client(project: str) -> bigquery.Client:
     return bigquery.Client(project=project)
+
+
+def create_bq_storage_client() -> BigQueryReadClient:
+    return BigQueryReadClient()
 
 
 @dc.dataclass(slots=True)
@@ -68,111 +89,163 @@ class TransferProgressSpan:
     throttled_writes: int = 0
 
 
-@dc.dataclass(slots=True)
+@dc.dataclass()
 class TransferProgress:
-    total_rows: int = 0  # Total rows in the source table / query (BigQuery)
-    rows_read: int = 0  # Rows read from BigQuery
+    total_rows: int  # Total rows in the source table / query results
+    writers: list[WriterTransferProgress]
+    _last_spans: deque[TransferProgressSpan]  # Last progress spans, to calculate speed and other metrics (newest first)
+    _progress_events: "mp.SimpleQueue[WriterEvent]"
 
-    # current: TransferProgressSpan = dc.field(default_factory=TransferProgressSpan)
-    last_spans: deque[TransferProgressSpan] = dc.field(
-        default_factory=lambda: deque(maxlen=PROGRESS_SPAN_HISTORY_SIZE))
-    """Last progress spans, to calculate speed and other metrics. From the newest to the oldest."""
+    def __init__(self):
+        self.total_rows = 0
+        self.writers = []
+        self._last_spans = deque(maxlen=PROGRESS_SPAN_HISTORY_SIZE)
+        self._last_spans.append(TransferProgressSpan())
+        self._progress_events = mp.SimpleQueue()
+
+    def add_writer_progress(self) -> WriterTransferProgress:
+        writer_index = len(self.writers)
+        writer_progress = WriterTransferProgress(writer_index, self._progress_events, self)
+        self.writers.append(writer_progress)
+        return writer_progress
+
+    def _run_progress_observer(self):
+        while True:
+            state = self._progress_events.get()
+            worker_progress = self.writers[state.writer_index]
+            worker_progress.handle(state)
+
+    def _run(self):
+        while True:
+            time.sleep(PROGRESS_SPAN_DURATION)
+            self._last_spans.appendleft(TransferProgressSpan())
+
+    def start(self):
+        queue_thread = Thread(target=self._run_progress_observer, daemon=True, name="writers_progress_observer")
+        queue_thread.start()
+        main_thread = Thread(target=self._run, daemon=True, name="transfer_progress_monitor")
+        main_thread.start()
 
     @property
     def current(self) -> TransferProgressSpan:
-        if not self.last_spans:
-            self.last_spans.appendleft(TransferProgressSpan())
-        return self.last_spans[0]
+        return self._last_spans[0]
+
+    @property
+    def rows_written(self) -> int:
+        return sum(w.rows_written for w in self.writers)
 
     @property
     def failure_rate(self) -> float:
         """Failure rate of the last spans, as a percentage of unprocessed rows."""
         rows_written = 0
         rows_processed = 0
-        for span in self.last_spans:
+        for span in self._last_spans:
             rows_written += span.rows_written
             rows_processed += span.rows_processed
         if rows_processed == 0:
             return 0.0
         return 1.0 - (rows_written / rows_processed)
 
-
     @property
     def speed(self) -> float:  # Transfer speed, rows/sec.
         started_at = 0
         rows_written = 0
-        for span in self.last_spans:
+        for span in self._last_spans:  # From newest to oldest
             started_at = span.started_at
             rows_written += span.rows_written
         return rows_written / (time.monotonic() - started_at)
 
-    def run(self):
-        while True:
-            time.sleep(PROGRESS_SPAN_DURATION)
-            self.last_spans.appendleft(TransferProgressSpan())
+
+@dc.dataclass(slots=True, unsafe_hash=True)
+class WriterEvent(ABC):
+    writer_index: int
+
+
+@dc.dataclass(slots=True, unsafe_hash=True)
+class WriteFailed(WriterEvent):
+    pass
+
+
+@dc.dataclass(slots=True, unsafe_hash=True)
+class WriteSucceeded(WriterEvent):
+    rows_written: int
+    rows_processed: int
+
+
+@dc.dataclass(slots=True, unsafe_hash=True)
+class WriterRunning(WriterEvent):
+    pass
 
 
 @dc.dataclass(slots=True)
-class ConsumerTransferProgress:
+class WriterTransferProgress:
     """Progress of a single consumer thread."""
+    writer_index: int
+    _progress_events: "mp.SimpleQueue[WriterEvent]"
     total: TransferProgress
     started_at: float = dc.field(default_factory=time.monotonic)
     rows_written: int = 0
     rows_processed: int = 0  # Rows were sent (not necessarily written) to DynamoDB
     # rows_unprocessed: int = 0  # Rows (in a batch) that were not written (e.g. due to throttling)
     throttled_writes: int = 0
-
     state: Literal["RUNNING", "WAITING"] = "RUNNING"  # State of the consumer thread
 
-    def wait_on_throttling(self, seconds):
-        self.state = "WAITING"
-        time.sleep(seconds)
-        self.throttled_writes += 1
-        self.total.current.throttled_writes += 1
-        self.state = "RUNNING"
+    def handle(self, state: WriterEvent):
+        match state:
+            case WriteFailed():
+                self.state = "WAITING"
+                self.throttled_writes += 1
+                self.total.current.throttled_writes += 1
+            case WriteSucceeded(_, rows_written, rows_processed):
+                self.rows_written += rows_written
+                self.rows_processed += rows_processed
+                current_span = self.total.current
+                current_span.rows_written += rows_written
+                current_span.rows_processed += rows_processed
+            case WriterRunning():
+                self.state = "RUNNING"
 
-    def handle_write_result(self, num_items: int, num_unprocessed_items: int):
+    def report_throttled(self):
+        self._progress_events.put(WriteFailed(self.writer_index))
+
+    def report_running(self):
+        self._progress_events.put(WriterRunning(self.writer_index))
+
+    def report_written(self, num_items: int, num_unprocessed_items: int):
         assert num_items > num_unprocessed_items, "Whole batch was not processed"
-        self.rows_written += num_items - num_unprocessed_items
-        self.rows_processed += num_items
-        current_span = self.total.current
-        current_span.rows_written += num_items - num_unprocessed_items
-        current_span.rows_processed += num_items
-
-
-def can_scale_up(
-    progress: TransferProgress,
-    consumers: Collection[ConsumerTransferProgress],
-) -> bool:
-    if any(consumer.state == "WAITING" for consumer in consumers):
-        return False  # Throttling is happening, wait
-    if progress.failure_rate > 0.1:
-        return False  # More than 10% of rows were not processed (throttled), wait
-    return True
+        self._progress_events.put(WriteSucceeded(
+            self.writer_index,
+            rows_written=num_items - num_unprocessed_items,
+            rows_processed=num_items
+        ))
 
 
 class UnprocessedItemsError(Exception):
     pass
 
 
-def create_retry_policy(progress: ConsumerTransferProgress) -> Retrying:
-    return Retrying(
-        reraise=True,  # Reraise the original exception after all retries fail (instead of RetryError)
-        sleep=progress.wait_on_throttling,
-        retry=retry_if_exception(lambda e: isinstance(e, UnprocessedItemsError) or (
-                isinstance(e, ClientError) and e.response["Error"]["Code"] in THROTTLING_ERRORS  # type: ignore
-        )),
-        stop=stop_after_delay(RETRY_STOP_AFTER),
-        wait=wait_exponential_jitter(initial=1, max=RETRY_MAX_WAIT)  # First wait 1 second, increase exponentially
-    )
-
-
 class DynamoDbClient:
-    def __init__(self, progress: ConsumerTransferProgress):
+    def __init__(self, progress: WriterTransferProgress):
         self.progress = progress
-        self.retryer = create_retry_policy(progress)
+        self.retryer = self._create_retry_policy()
         # We can refresh the client later, like every time N minutes, to avoid ExpiredTokenException
         self._client: "CoreDynamoDBClient" = create_aws_session().client("dynamodb", config=AWS_CONNECTION_PARAMS)
+
+    def _create_retry_policy(self) -> Retrying:
+        return Retrying(
+            reraise=True,  # Reraise the original exception after all retries fail (instead of RetryError)
+            sleep=self._wait_on_throttling,
+            retry=retry_if_exception(lambda e: isinstance(e, UnprocessedItemsError) or (
+                    isinstance(e, ClientError) and e.response["Error"]["Code"] in THROTTLING_ERRORS  # type: ignore
+            )),
+            stop=stop_after_delay(RETRY_STOP_AFTER),
+            wait=wait_exponential_jitter(initial=RETRY_WAIT_INIT, max=RETRY_WAIT_MAX)
+        )
+
+    def _wait_on_throttling(self, seconds):
+        self.progress.report_throttled()
+        time.sleep(seconds)
+        self.progress.report_running()
 
     def _batch_write_item(self, table_arn: str, items: list) -> list:
         response = self._client.batch_write_item(
@@ -183,7 +256,7 @@ class DynamoDbClient:
         table_unprocessed_items = []
         if unprocessed_items := response.get("UnprocessedItems"):
             table_unprocessed_items = list(unprocessed_items.values())[0]
-        self.progress.handle_write_result(len(items), len(table_unprocessed_items))
+        self.progress.report_written(len(items), len(table_unprocessed_items))
         return table_unprocessed_items
 
     def batch_write_item(self, table_arn: str, items: list) -> None:
@@ -196,21 +269,21 @@ class DynamoDbClient:
 
 
 # See boto3.dynamodb.table.BatchWriter for reference
-class BatchDynamoWriter(AbstractContextManager):
-    def __init__(self, config: Destination, progress: ConsumerTransferProgress):
+class BatchWriter(AbstractContextManager):
+    def __init__(self, config: Destination, progress: WriterTransferProgress):
         self.config = config
         self.dynamo_client = DynamoDbClient(progress)
         self._items = []
 
-    def __exit__(self, exc, _, __):
-        if not exc:
+    def __exit__(self, exc_type, exc_value, __):
+        if not exc_type or isinstance(exc_value, KeyboardInterrupt):
             while self._items:
                 self._flush()
 
     def put(self, row: dict):
         item = {'PutRequest': {'Item': row}}
         self._items.append(item)
-        if len(self._items) >= WRITER_MAX_BATCH_SIZE:
+        if len(self._items) >= self.config.put_batch_max_size:
             self._flush()
 
     def _flush(self):
@@ -218,126 +291,150 @@ class BatchDynamoWriter(AbstractContextManager):
         self._items = []
         if not items:
             return  # Nothing to flush
-        assert len(items) <= WRITER_MAX_BATCH_SIZE
         self.dynamo_client.batch_write_item(self.config.table_arn, items)
 
 
-class ConsumerThread(Thread):
-    def __init__(self, queue: Queue, config: Destination, transform_fn: Callable[[dict], dict],
-                 progress: TransferProgress):
-        super().__init__()
-        self.queue = queue
-        self.config = config
-        self.transform_fn = transform_fn
-        self.progress = ConsumerTransferProgress(progress)
-        self.exception: Exception | None = None
+def prepare_bq_source(config: Source, progress: TransferProgress) -> bigquery.Table:
+    bq_client = create_bq_client(config.project)
+    if config.query:
+        query_job = bq_client.query(config.query)  # Create a query job
+        query_job.result()  # Wait for the query to complete
 
-    def run(self):
-        self.progress.started_at = time.monotonic()
-        try:
-            with BatchDynamoWriter(self.config, self.progress) as writer:
-                while True:
-                    bq_row = self.queue.get()
-                    dynamo_row = self.transform_fn(bq_row)
-                    writer.put(dynamo_row)
-        except ShutDown:
-            logger.info("Queue has been closed, exiting consumer thread")
-        except Exception as e:
-            self.exception = e  # Will be reraised by the pool
+        # Get the destination table for the query results.
+        #
+        # All queries write to a destination table. If a destination table is not
+        # specified, the BigQuery populates it with a reference to a temporary
+        # anonymous table after the query completes.
+        table_ref = query_job.destination
+        if not table_ref:
+            raise RuntimeError("No destination table available")
+    else:
+        table_ref = config.table_ref
+
+    source_table = bq_client.get_table(table_ref)
+    if source_table.num_rows:
+        progress.total_rows = source_table.num_rows
+    else:
+        logger.warning("Cannot determine the number of rows in the destination table")
+
+    return source_table
 
 
-class WritersPool:
-    def __init__(self, queue: Queue, config: Destination, transform_fn: Callable[[dict], dict],
-                 progress: TransferProgress):
-        self._queue = queue
+class WorkerPool:
+    @classmethod
+    def create(cls, config: Transfer, progress: TransferProgress) -> WorkerPool:
+        source_table = prepare_bq_source(config.source, progress)
+
+        client = create_bq_storage_client()
+        read_req = ReadSession()
+        read_req.table = source_table.path.lstrip('/')
+        read_req.data_format = DataFormat.AVRO
+        session = client.create_read_session(
+            parent=f"projects/{source_table.project}",
+            read_session=read_req,
+            max_stream_count=config.max_read_streams,
+        )
+
+        return cls(session, config, progress)
+
+    def __init__(self,
+                 session: ReadSession,
+                 config: Transfer, progress: TransferProgress):
+        self._session = session
+        self._read_streams: Sequence[str] = [stream.name for stream in session.streams]
         self._config = config
-        self._transform_fn = transform_fn
         self._progress = progress
-        self._workers: list[ConsumerThread] = []
-        self._controller = Thread(daemon=True, target=self._run_controller)
 
-    @property
-    def progress(self) -> list[ConsumerTransferProgress]:
-        return [worker.progress for worker in self._workers]
+        assert config.max_read_streams % config.worker_writers == 0
+        self._max_size = config.max_read_streams // config.worker_writers
+        self._workers: list[mp.Process] = []
 
-    def is_alive(self) -> bool:
-        exceptions = [worker.exception for worker in self._workers if worker.exception]
-        if exceptions:
-            raise ExceptionGroup("Unhandled exceptions in consumer threads", exceptions)
-        return any(thread.is_alive() for thread in self._workers)
+    def __len__(self):
+        return len(self._workers)
 
-    def _start_consumer_thread(self):
-        consumer = ConsumerThread(self._queue, self._config, self._transform_fn, self._progress)
-        consumer.start()
-        self._workers.append(consumer)
-
-    def _run_controller(self):
-        while len(self._workers) < THREAD_POOL_MAX_SIZE:
-            time.sleep(THREAD_POOL_STABILISATION_WINDOW)
-            while True:
-                if can_scale_up(self._progress, [w.progress for w in self._workers]):
-                    logger.debug("Adding new consumer thread to the pool")
-                    self._start_consumer_thread()
-                    break
-                time.sleep(1)
-        logger.info("Consumer thread pool is full, no more threads will be added")
+    def is_any_alive(self) -> bool:
+        return any(worker.is_alive() for worker in self._workers)
 
     def start(self):
-        logger.info("Adding initial consumer thread(s) to the pool")
-        for _ in range(THREAD_POOL_START_SIZE):
-            self._start_consumer_thread()
+        t = Thread(target=self._run_controller, daemon=True, name="worker_pool_controller")
+        t.start()
 
-        # Start the control thread (to grow the pool gradually)
-        self._controller.start()
+    def _start_next_worker(self) -> None:
+        wp_index = len(self._workers)
+        num_writers = self._config.worker_writers
+        logger.debug(f"Adding new worker process ({wp_index})...")
+        worker = Worker(self._read_streams[wp_index * num_writers:(wp_index + 1) * num_writers],
+                        self._config, self._progress)
+        wp = mp.Process(target=worker.run, name="worker")
+        wp.start()
+        self._workers.append(wp)
+
+    def _run_controller(self):
+        self._start_next_worker()
+        while len(self._workers) < self._max_size:
+            time.sleep(WORKER_POOL_STABILISATION_WINDOW)
+            while True:
+                if can_scale_up(self._progress):
+                    self._start_next_worker()
+                    break
+                time.sleep(1)
 
 
-class BigQueryReader:
-    def __init__(self, config: Source, progress: TransferProgress):
-        self.config = config
-        self.progress = progress
-        # BQ client is thread-safe, see https://github.com/googleapis/python-bigquery/pull/132/files
-        self.client = create_bq_client(config.project)
+class Worker:
+    def __init__(self, read_streams: Collection[str], config: Transfer, progress: TransferProgress):
+        self._read_streams = read_streams
+        self._config = config
+        self._progress_of = [progress.add_writer_progress() for _ in read_streams]
 
-    def prepare_results(self) -> bigquery.Table:
-        if self.config.query:
-            query_job = self.client.query(self.config.query)  # Create a query job
-            query_job.result()  # Wait for the query to complete
-
-            # Get the destination table for the query results.
-            #
-            # All queries write to a destination table. If a destination table is not
-            # specified, the BigQuery populates it with a reference to a temporary
-            # anonymous table after the query completes.
-            table_ref = query_job.destination
-            if not table_ref:
-                raise RuntimeError("No destination table available")
-        else:
-            table_ref = cast(str, self.config.table)
-
-        # Get the schema (and other properties) for the destination table.
-        #
-        # A schema is useful for converting from BigQuery types to Python types.
-        destination = self.client.get_table(table_ref)
-        if destination.num_rows:
-            self.progress.total_rows = destination.num_rows
-        else:
-            logger.warning("Cannot determine the number of rows in the destination table")
-
-        return destination
-
-    def read_into(self, source: bigquery.Table, queue: Queue):
+    def run(self):
+        shutting_down = Event()
+        transformers = resolve_transform_fn(self._config)
+        stream_processors = [
+            StreamProcessor(stream_name, self._config.destination, transformers, progress, shutting_down)
+            for stream_name, progress in zip(self._read_streams, self._progress_of)
+        ]
+        worker_threads = [
+            WorkerThread("writer", target=sp.run, name="bq_stream_processor")
+            for sp in stream_processors
+        ]
         try:
-            # Download rows.
-            #
-            # The client library automatically handles pagination.
-            rows = self.client.list_rows(source, page_size=BQ_PAGE_SIZE)
-            for row in rows:
-                # Schedule the row for writing to DynamoDB (or wait if the queue is full)
-                queue.put(row)
-                self.progress.rows_read += 1
-        except ShutDown:
-            logger.info("Queue has been closed, stopping BigQuery reader")
-        except Exception:  # noqa
-            logger.exception("Unexpected exception occurred while reading from BigQuery")
+            for wt in worker_threads:
+                wt.start()
+            while any_threads_alive(worker_threads):
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            pass  # Aborted, shutting down gracefully
         finally:
-            queue.shutdown()  # Signal completion to the writers
+            shutting_down.set()
+
+
+class StreamProcessor:  # WorkerThread
+    def __init__(self, read_stream_name: str,
+                 config: Destination, transformers: list[Callable[[dict], dict]],
+                 progress: WriterTransferProgress,
+                 shutting_down: Event):
+        self._read_stream_name = read_stream_name
+        self._config = config
+        self._transformers = transformers
+        self._progress = progress
+        self._shutting_down = shutting_down
+
+    def _transform(self, row) -> dict:
+        for transformer in self._transformers:
+            row = transformer(row)
+        return row
+
+    def run(self):
+        client = create_bq_storage_client()
+        read_rows_stream = client.read_rows(self._read_stream_name)
+        with BatchWriter(self._config, self._progress) as writer:
+            # fastavro returns EOFError instead of StopIterationError starting v1.8.4,
+            # see https://github.com/googleapis/python-bigquery-storage/pull/687
+            try:
+                for row in read_rows_stream.rows():
+                    dynamo_row = self._transform(row)
+                    writer.put(dynamo_row)
+                    if self._shutting_down.is_set():
+                        break
+            except EOFError:
+                pass

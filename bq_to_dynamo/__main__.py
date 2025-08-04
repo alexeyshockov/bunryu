@@ -1,153 +1,43 @@
 import logging
+import multiprocessing as mp
 import time
-from contextlib import contextmanager
-from queue import Queue
-from sys import stdout
-from threading import Thread
-
-from rich.layout import Layout
-from rich.live import Live
-from rich.panel import Panel
-from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
-from rich.table import Table
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("bq_to_dynamo.runner")
-logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
 
 import rich_click as click
 
-from .app import QUEUE_MAX_SIZE, BigQueryReader, WritersPool, TransferProgress
-from .transfer_config import read_transfer_config, resolve_transform_fn
-
-
-class LoggingProgressMonitor:
-    def __init__(self, stats: TransferProgress, writers: WritersPool):
-        self.stats = stats
-        self.writers = writers
-        self.last_update_time = 0.0
-
-    def update(self):
-        if (time.monotonic() - self.last_update_time) < 10:  # Update once in 10 seconds
-            return
-
-        self.last_update_time = time.monotonic()
-        extra_info = {
-            "writers": 0,
-            "written": 0,
-            "sent": 0,
-            "throttled_batch_writes": 0,
-        }
-        for consumer in self.writers.progress:
-            extra_info["writers"] += 1
-            extra_info["written"] += consumer.rows_written
-            extra_info["sent"] += consumer.rows_processed
-            extra_info["throttled_batch_writes"] += consumer.throttled_writes
-        logger.info(
-            f"Rows read: {self.stats.rows_read}, Speed: {self.stats.speed:.2f} rows/sec",
-            extra=extra_info,
-        )
-
-
-class RichProgressMonitor:
-    def __init__(self, stats: TransferProgress, writers: WritersPool):
-        self.stats = stats
-        self.writers = writers
-        self.layout = layout = Layout()
-        layout.split(
-            Layout(name="progress_bar", size=3),
-            Layout(name="current_stats", size=3),
-            Layout(name="threads"),
-        )
-        self.overall_progress = overall_progress = Progress(
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            "[progress.percentage]{task.percentage:>3.0f}%",
-            "•",
-            TextColumn("{task.completed}/{task.total} rows"),
-            TimeElapsedColumn(),
-            TimeRemainingColumn(),
-            expand=True,
-        )
-        self.overall_task = overall_progress.add_task(
-            "Total Progress", total=stats.total_rows, completed=stats.rows_read)
-        layout["progress_bar"].update(Panel(overall_progress))
-
-    def _render_current(self):
-        stats_table = Table.grid()
-        stats_table.add_row("Transfer speed (rows/sec):", f"{self.stats.speed:.2f}")
-        return Panel(stats_table, title="Current Span Stats")
-
-    def _render_workers(self):
-        thread_table = Table(title="Threads", show_header=True, header_style="bold magenta")
-        thread_table.add_column("Writer")
-        thread_table.add_column("State")
-        thread_table.add_column("Written")
-        thread_table.add_column("Sent")
-        thread_table.add_column("Throttled")
-        thread_table.add_column("Throttled (batch requests)")
-        for i, consumer in enumerate(self.writers.progress):
-            thread_table.add_row(f"Thread {i + 1}",
-                                 f"{consumer.state}",
-                                 f"{consumer.rows_written}",
-                                 f"{consumer.rows_processed}",
-                                 f"{consumer.rows_processed - consumer.rows_written}",
-                                 f"{consumer.throttled_writes}")
-        return thread_table
-
-    def update(self):
-        self.overall_progress.update(self.overall_task, completed=self.stats.rows_read)
-        self.layout["current_stats"].update(self._render_current())
-        self.layout["threads"].update(self._render_workers())
-
-
-@contextmanager
-def progress_monitor(stats: TransferProgress, writers: WritersPool):
-    if stdout.isatty():
-        monitor = RichProgressMonitor(stats, writers)
-        with Live(monitor.layout, refresh_per_second=1, screen=True):
-            yield monitor
-    else:
-        monitor = LoggingProgressMonitor(stats, writers)
-        yield monitor
+from .app import TransferProgress, WorkerPool
+from .progress_monitor import progress_monitor
+from .transfer_config import read_transfer_config
 
 
 @click.command()
 @click.argument("transfer_config_path", type=click.Path(exists=True, dir_okay=False))
 def main(transfer_config_path):
+    mp.set_start_method("spawn")
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
+
+    logger = logging.getLogger("bq_to_dynamo")
+
     transfer_config = read_transfer_config(transfer_config_path)
-    row_transform_fn = resolve_transform_fn(transfer_config)
-
     stats = TransferProgress()
-    # Shared queue for all threads, with rows received from BigQuery
-    rows_queue = Queue(maxsize=QUEUE_MAX_SIZE)
 
-    reader = BigQueryReader(transfer_config.source, stats)
-    writers = WritersPool(rows_queue, transfer_config.destination, row_transform_fn, stats)
+    logger.info("Preparing the worker pool...")
+    workers = WorkerPool.create(transfer_config, stats)
 
-    logger.info("Preparing the source table...")
-    bq_source_table = reader.prepare_results()
+    logger.info("Starting the transfer...")
+    stats.start()
+    workers.start()
 
-    stats_thread = Thread(daemon=True, target=stats.run)
-    reader_thread = Thread(target=reader.read_into, args=(bq_source_table, rows_queue))
-
-    stats_thread.start()
-    reader_thread.start()
-    writers.start()
-
-    logger.info("Starting transfer...")
-    time.sleep(1)  # Give some time to writer threads to start
+    time.sleep(1.0)  # Give the pool some time to initialize
 
     try:
-        with progress_monitor(stats, writers) as monitor:
-            while writers.is_alive() and reader_thread.is_alive():
-                time.sleep(0.5)
+        with progress_monitor(stats, workers) as monitor:
+            while workers.is_any_alive():
+                time.sleep(1.0)
                 monitor.update()
     except KeyboardInterrupt:
         logger.info("Aborted, shutting down gracefully")
-    finally:
-        if not rows_queue.is_shutdown:
-            rows_queue.shutdown()  # Both reader and writers should stop (gracefully) after it
+        # Workers will handle the shutdown themselves
 
 
 if __name__ == "__main__":

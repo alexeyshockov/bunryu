@@ -1,8 +1,3 @@
-from datetime import datetime
-
-from feast.infra.online_stores.helpers import compute_entity_id
-from feast.protos.feast.types.EntityKey_pb2 import EntityKey
-from feast.protos.feast.types.Value_pb2 import Value
 from pydantic import BaseModel
 
 
@@ -19,9 +14,11 @@ class FeastTransform(BaseModel):
 class FeastTransformer:
     def __init__(self, config: dict):
         self.config = FeastTransform(**config)
-        self.run_timestamp = datetime.now().isoformat()
 
     def encode_row(self, row: dict) -> dict:
+        from feast.infra.online_stores.helpers import compute_entity_id
+        from feast.protos.feast.types.EntityKey_pb2 import EntityKey
+
         entity_key = EntityKey()
         for key in self.config.entity_key:
             entity_key.join_keys.append(key)
@@ -35,12 +32,14 @@ class FeastTransformer:
 
         return {
             "entity_id": entity_id,
-            "event_ts": row["feature_timestamp"] if "feature_timestamp" in row else self.run_timestamp,
+            "event_ts": row["feature_timestamp"],
             "values": values,
         }
 
 
-def _value_to_feast(value) -> Value:
+def _value_to_feast(value):
+    from feast.protos.feast.types.Value_pb2 import Value
+
     feast_value = Value()
     if isinstance(value, str):
         feast_value.string_val = value

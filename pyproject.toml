@@ -12,6 +12,8 @@ dependencies = [
 
     "click ~=8.2",
     "rich-click ~=1.8",
+
+    "google-cloud-bigquery-storage[fastavro] ~=2.30",
 ]
 
 [dependency-groups]
@@ -23,7 +25,7 @@ postgres = [
     "psycopg ~=3.1",
 ]
 feast = [
-    "feast ~=0.51",
+    "feast ~=0.51.0",
 ]
 vfd = [
     "msgpack ~=1.1",
