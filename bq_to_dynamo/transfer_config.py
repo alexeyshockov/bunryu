@@ -39,7 +39,7 @@ class Transfer(BaseModel):
     source: Source
     transform: dict[str, Any] | None = None
     max_read_streams: int = 50
-    worker_writers: int = 5
+    worker_writers: int = 10
 
 
 def read_transfer_config(file_path: Path | str) -> Transfer:

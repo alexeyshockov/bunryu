@@ -16,6 +16,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from google.cloud import bigquery
 from google.cloud.bigquery_storage_v1 import BigQueryReadClient
+from google.cloud.bigquery_storage_v1.reader import ReadRowsStream
 from google.cloud.bigquery_storage_v1.types import DataFormat
 from google.cloud.bigquery_storage_v1.types import ReadSession
 from tenacity import wait_exponential_jitter, stop_after_delay, retry_if_exception, Retrying
@@ -275,8 +276,8 @@ class BatchWriter(AbstractContextManager):
         self.dynamo_client = DynamoDbClient(progress)
         self._items = []
 
-    def __exit__(self, exc_type, exc_value, __):
-        if not exc_type or isinstance(exc_value, KeyboardInterrupt):
+    def __exit__(self, exc_type, _, __):
+        if not exc_type:
             while self._items:
                 self._flush()
 
@@ -294,7 +295,7 @@ class BatchWriter(AbstractContextManager):
         self.dynamo_client.batch_write_item(self.config.table_arn, items)
 
 
-def prepare_bq_source(config: Source, progress: TransferProgress) -> bigquery.Table:
+def prepare_bq_source(config: Source) -> bigquery.Table:
     bq_client = create_bq_client(config.project)
     if config.query:
         query_job = bq_client.query(config.query)  # Create a query job
@@ -312,36 +313,50 @@ def prepare_bq_source(config: Source, progress: TransferProgress) -> bigquery.Ta
         table_ref = config.table_ref
 
     source_table = bq_client.get_table(table_ref)
-    if source_table.num_rows:
-        progress.total_rows = source_table.num_rows
-    else:
-        logger.warning("Cannot determine the number of rows in the destination table")
-
     return source_table
 
 
 class WorkerPool:
     @classmethod
     def create(cls, config: Transfer, progress: TransferProgress) -> WorkerPool:
-        source_table = prepare_bq_source(config.source, progress)
+        source_table = prepare_bq_source(config.source)
+
+        # Fetch the last "feature_timestamp" from the source table
+        bq_client = create_bq_client(config.source.project)
+        results = bq_client.query(
+            f"SELECT feature_timestamp, COUNT(*) AS num_rows "
+            f"FROM `{source_table.dataset_id}.{source_table.table_id}` "
+            f"GROUP BY feature_timestamp ORDER BY 1 DESC "
+            f"LIMIT 3"
+        ).result()
+        last_feature_timestamp = None
+        for row in results:
+            last_feature_timestamp = row.feature_timestamp
+            progress.total_rows = row.num_rows
+            break
+        assert last_feature_timestamp
 
         client = create_bq_storage_client()
         read_req = ReadSession()
         read_req.table = source_table.path.lstrip('/')
         read_req.data_format = DataFormat.AVRO
+        read_req.read_options.row_restriction = f'feature_timestamp = "{last_feature_timestamp}"'
         session = client.create_read_session(
             parent=f"projects/{source_table.project}",
             read_session=read_req,
             max_stream_count=config.max_read_streams,
         )
 
+        # We got it from the query above already
+        # progress.total_rows = session.estimated_row_count
+
         return cls(session, config, progress)
 
     def __init__(self,
-                 session: ReadSession,
+                 bq_session: ReadSession,
                  config: Transfer, progress: TransferProgress):
-        self._session = session
-        self._read_streams: Sequence[str] = [stream.name for stream in session.streams]
+        self._bq_session = bq_session
+        self._read_streams: Sequence[str] = [stream.name for stream in bq_session.streams]
         self._config = config
         self._progress = progress
 
@@ -362,9 +377,9 @@ class WorkerPool:
     def _start_next_worker(self) -> None:
         wp_index = len(self._workers)
         num_writers = self._config.worker_writers
-        logger.debug(f"Adding new worker process ({wp_index})...")
-        worker = Worker(self._read_streams[wp_index * num_writers:(wp_index + 1) * num_writers],
-                        self._config, self._progress)
+        logger.debug(f"Adding new worker process...")
+        worker = Worker(self._config, self._progress,
+                        self._bq_session, self._read_streams[wp_index * num_writers:(wp_index + 1) * num_writers])
         wp = mp.Process(target=worker.run, name="worker")
         wp.start()
         self._workers.append(wp)
@@ -378,24 +393,37 @@ class WorkerPool:
                     self._start_next_worker()
                     break
                 time.sleep(1)
+        logger.debug(f"Worker pool is full, {len(self._workers)} workers started")
 
 
 class Worker:
-    def __init__(self, read_streams: Collection[str], config: Transfer, progress: TransferProgress):
-        self._read_streams = read_streams
+    def __init__(self, config: Transfer, progress: TransferProgress,
+                 bq_session, read_streams: Collection[str]):
         self._config = config
+        self._bq_session = bq_session
+        self._read_streams = read_streams
         self._progress_of = [progress.add_writer_progress() for _ in read_streams]
+
+    def _process_stream(self,
+                        stream_reader: BqStreamReader, progress: WriterTransferProgress,
+                        shutting_down: Event):
+        with BatchWriter(self._config.destination, progress) as writer:
+            for row in stream_reader.read_rows():
+                writer.put(row)
+                if shutting_down.is_set():
+                    break
 
     def run(self):
         shutting_down = Event()
         transformers = resolve_transform_fn(self._config)
-        stream_processors = [
-            StreamProcessor(stream_name, self._config.destination, transformers, progress, shutting_down)
-            for stream_name, progress in zip(self._read_streams, self._progress_of)
+        bq_storage_client = create_bq_storage_client()
+        readers = [
+            BqStreamReader(bq_storage_client, self._bq_session, stream_name, transformers)
+            for stream_name in self._read_streams
         ]
         worker_threads = [
-            WorkerThread("writer", target=sp.run, name="bq_stream_processor")
-            for sp in stream_processors
+            WorkerThread("writer", target=self._process_stream, args=(reader, progress, shutting_down))
+            for reader, progress in zip(readers, self._progress_of)
         ]
         try:
             for wt in worker_threads:
@@ -408,33 +436,24 @@ class Worker:
             shutting_down.set()
 
 
-class StreamProcessor:  # WorkerThread
-    def __init__(self, read_stream_name: str,
-                 config: Destination, transformers: list[Callable[[dict], dict]],
-                 progress: WriterTransferProgress,
-                 shutting_down: Event):
-        self._read_stream_name = read_stream_name
-        self._config = config
-        self._transformers = transformers
-        self._progress = progress
-        self._shutting_down = shutting_down
+@dc.dataclass(frozen=True, slots=True)
+class BqStreamReader:
+    bq_storage_client: BigQueryReadClient
+    read_session: ReadSession
+    read_stream_name: str
+    transformers: list[Callable[[dict], dict]]
 
     def _transform(self, row) -> dict:
-        for transformer in self._transformers:
+        for transformer in self.transformers:
             row = transformer(row)
         return row
 
-    def run(self):
-        client = create_bq_storage_client()
-        read_rows_stream = client.read_rows(self._read_stream_name)
-        with BatchWriter(self._config, self._progress) as writer:
-            # fastavro returns EOFError instead of StopIterationError starting v1.8.4,
-            # see https://github.com/googleapis/python-bigquery-storage/pull/687
-            try:
-                for row in read_rows_stream.rows():
-                    dynamo_row = self._transform(row)
-                    writer.put(dynamo_row)
-                    if self._shutting_down.is_set():
-                        break
-            except EOFError:
-                pass
+    def read_rows(self):
+        read_rows_stream = self.bq_storage_client.read_rows(self.read_stream_name)
+        # fastavro returns EOFError instead of StopIterationError starting v1.8.4,
+        # see https://github.com/googleapis/python-bigquery-storage/pull/687
+        try:
+            for row in read_rows_stream.rows(self.read_session):
+                yield self._transform(row)
+        except EOFError:
+            pass
