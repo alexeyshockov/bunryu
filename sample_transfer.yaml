@@ -1,7 +1,7 @@
 destination:
   table: test_table
 source:
-  project: sample_project
-  # language=genericsql
+  project: sample_project_${version}
+  # language=bigquery
   query: |
-    SELECT * FROM accounts WHERE is_deleted != true
+    SELECT * FROM accounts WHERE is_deleted != true AND country_code = '${country_code}'
