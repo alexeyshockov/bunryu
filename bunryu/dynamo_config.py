@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from .config import QuerySource, TableSource, read_config
-from .executor import WorkerExecutor, ThreadExecutor
+from .executor import ThreadExecutor, WorkerExecutor
 
 
 class DynamoTransfer(BaseModel):
@@ -17,7 +17,9 @@ class DynamoTransfer(BaseModel):
     streams_start: int = 10
     streams_max_in_flight: int = 50
     streams_stabilisation_window: int = 15  # Seconds, to wait before adding more DynamoDB writers
-    throttling_threshold: float = 0.1  # Scaling threshold (start processing the next stream if throttling is below this value)
+    throttling_threshold: float = (
+        0.1  # Scaling threshold (start processing the next stream if throttling is below this value)
+    )
     executor_type: Literal["thread_pool", "worker_pool"] = "worker_pool"
 
     @property
@@ -40,8 +42,7 @@ class Destination(BaseModel):
     table_arn: str
     # As per AWS docs: https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_BatchWriteItem.html
     put_max_batch_size: int = 25
-    if_not_exists: FailIfNotExists | CreateIfNotExists = Field(
-        discriminator="action", default_factory=FailIfNotExists)
+    if_not_exists: FailIfNotExists | CreateIfNotExists = Field(discriminator="action", default_factory=FailIfNotExists)
 
 
 def read_transfer_config(file_path: Path | str, inputs: Mapping[str, Any] | Collection[str]) -> DynamoTransfer:

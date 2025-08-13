@@ -1,11 +1,10 @@
 from __future__ import annotations
 
+import dataclasses as dc
 import inspect
 from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
-
-import dataclasses as dc
-from typing import overload, Any
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from typing import Any, overload
 
 type Handler[T] = Callable[[T], None]
 type HandlerManager[T] = AbstractContextManager[Handler[T]]
@@ -37,7 +36,6 @@ class HandlerPipeline[T2, T]:  # HandlerDecorator[T2, T]:
     @overload
     def __rshift__(self, n: HandlerManager[T2]) -> HandlerManager[T]:
         """Resolve the pipeline."""
-        ...
 
     @overload
     def __rshift__[T3](self, n: HandlerPipeline[T3, T2]) -> HandlerPipeline[T3, T2]: ...

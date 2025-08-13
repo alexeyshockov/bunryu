@@ -9,10 +9,10 @@ import threading
 import time
 from abc import ABC
 from collections import deque
-from collections.abc import Callable, Mapping, Iterable, Sequence, Collection
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager, AbstractContextManager
-from typing import Literal, Any, cast
+from contextlib import AbstractContextManager, contextmanager
+from typing import Any, Literal, cast
 
 from google.cloud import bigquery as bq
 from google.cloud.bigquery_storage_v1 import BigQueryReadClient
@@ -20,7 +20,7 @@ from google.cloud.bigquery_storage_v1 import types as bq_storage
 
 from . import config
 from .flow import HandlerManager
-from .utils import QueueWriter, EventView, QueueReader
+from .utils import EventView, QueueReader, QueueWriter
 
 logger = logging.getLogger("bunryu")
 
@@ -72,7 +72,6 @@ class ExecutionExit(Exception):  # Like builtin GeneratorExit
     pass
 
 
-
 @dc.dataclass(slots=True)
 class Execution:
     source: bq.QueryJob | None
@@ -97,7 +96,7 @@ class Execution:
                 exec_source.set_result(target(execution, *args, **kwargs))
             except ExecutionExit:
                 exec_source.set_result(None)  # Graceful shutdown
-            except BaseException as e:
+            except Exception as e:  # noqa: BLE001
                 exec_source.set_exception(e)
 
         def handle_shutdown(signal_code, _):
@@ -181,6 +180,7 @@ def prepare_bq_source_table(execution: Execution, source: config.Source, /) -> b
 @dc.dataclass(slots=True, kw_only=True)
 class TransferProgressSnapshot:
     """A snapshot of transfer progress at a given moment (usually taken every 1s)."""
+
     rows_written: int
     rows_failed: int
     rows_processed: int
@@ -190,6 +190,7 @@ class TransferProgressSnapshot:
 @dc.dataclass(slots=True)
 class TransferProgressSpan:
     """A span of progress (like 1s window)."""
+
     started_at: float = dc.field(default_factory=time.monotonic)
     # rows_written: int = 0
     # rows_failed: int = 0
@@ -206,6 +207,7 @@ StreamState = Literal["SCHEDULED", "PROCESSING", "PAUSED", "COMPLETED"]
 @dc.dataclass(slots=True)
 class StreamProgress:
     """Progress on a single BigQuery table read stream."""
+
     bq_stream: BqReadStream
     state: StreamState = "SCHEDULED"
     worker_process_id: int | None = None
@@ -268,10 +270,7 @@ class TransferProgress:
 
     def __init__(self, bq_session: bq_storage.ReadSession, events_reader: QueueReader[StreamProgressEvent], /):
         self.total_rows = bq_session.estimated_row_count
-        self._streams = {
-            stream: StreamProgress(stream)
-            for stream in (BqReadStream(s) for s in bq_session.streams)
-        }
+        self._streams = {rs: StreamProgress(rs) for rs in (BqReadStream(s) for s in bq_session.streams)}
         self.streams = tuple(self._streams.values())
         self.errors = TransferProgressErrors()
         self.snapshots = deque(maxlen=PROGRESS_SNAPSHOTS_TO_KEEP)
@@ -320,9 +319,8 @@ class TransferProgress:
                 rows_failed=self.rows_failed,
                 rows_processed=self.rows_processed,
                 streams_by_state={
-                    stream.state: sum(1 for s in self.streams if s.state == stream.state)
-                    for stream in self.streams
-                }
+                    stream.state: sum(1 for s in self.streams if s.state == stream.state) for stream in self.streams
+                },
             )
             self.snapshots.appendleft(snapshot)
             if snapshots_left <= 0:
@@ -431,14 +429,14 @@ class StreamProgressReporter:
 
 
 class StreamProcessor:
-    def __init__(
-            self,
-            bq_session: bq_storage.ReadSession,
-            handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]],
-            progress_events: QueueWriter[StreamProgressEvent],
-            shutting_down: EventView,
-            bq_storage_client_factory: Callable[[], AbstractContextManager[BigQueryReadClient]] | None = None,
-            exc_formatter: Callable[[Exception], tuple[str, str]] | None = None
+    def __init__(  # noqa: PLR0913
+        self,
+        bq_session: bq_storage.ReadSession,
+        handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]],
+        progress_events: QueueWriter[StreamProgressEvent],
+        shutting_down: EventView,
+        bq_storage_client_factory: Callable[[], AbstractContextManager[BigQueryReadClient]] | None = None,
+        exc_formatter: Callable[[Exception], tuple[str, str]] | None = None,
     ) -> None:
         self.bq_session = bq_session
         self.handler_factory = handler_factory
@@ -477,6 +475,7 @@ class StreamProcessor:
 @dc.dataclass(frozen=True, slots=True)
 class BqReadStream:
     """Typed BigQuery read stream (name), to avoid primitive obsession and safely pass it over the wire."""
+
     name: str
 
     def __init__(self, source: bq_storage.ReadStream | str):
@@ -491,7 +490,6 @@ class BqReadStream:
         # fastavro returns EOFError instead of StopIterationError starting v1.8.4, see
         # https://github.com/googleapis/python-bigquery-storage/pull/687
         try:
-            for row in read_rows_stream.rows(session):
-                yield row
+            yield from read_rows_stream.rows(session)
         except EOFError:
             pass

@@ -7,10 +7,10 @@ from rich.console import RenderableType
 from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
+from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
-from .app import TransferProgress, Execution
+from .app import Execution, TransferProgress
 
 
 class LoggingProgressMonitor:
@@ -23,13 +23,16 @@ class LoggingProgressMonitor:
             time.sleep(10.0)
 
     def _report_progress(self, progress: TransferProgress):
-        self._logger.info("Transfer is in progress", extra={
-            "total_rows": progress.total_rows,
-            "rows_processed": progress.rows_written,
-            "speed": progress.speed,
-            # TODO failure_rate
-            # TODO throttle_rate
-        })
+        self._logger.info(
+            "Transfer is in progress",
+            extra={
+                "total_rows": progress.total_rows,
+                "rows_processed": progress.rows_written,
+                "speed": progress.speed,
+                # TODO failure_rate
+                # TODO throttle_rate
+            },
+        )
 
 
 class ExecutionLayout:
@@ -59,11 +62,10 @@ class ExecutionLayout:
         if transfer_progress := self._execution.transfer:
             if self._progress_bar_task is None:
                 self._progress_bar_task = self._progress_bar.add_task(
-                    "Transfer Progress",
-                    total=transfer_progress.total_rows, completed=transfer_progress.rows_written)
+                    "Transfer Progress", total=transfer_progress.total_rows, completed=transfer_progress.rows_written
+                )
             else:
                 self._progress_bar.update(self._progress_bar_task, completed=transfer_progress.rows_written)
-
 
     def _update(self):
         def render_current():
@@ -86,7 +88,6 @@ class ExecutionLayout:
             return t
 
         self._details.update(render_streams())
-
 
     def __rich__(self) -> RenderableType:
         self._update()

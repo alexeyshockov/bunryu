@@ -8,10 +8,10 @@ import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import boto3
 import rich_click as click
@@ -20,17 +20,28 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from google.cloud import bigquery as bq
 from google.cloud.bigquery_storage_v1 import types as bq_storage
-from tenacity import wait_exponential_jitter, stop_after_delay, retry_if_exception, Retrying
+from tenacity import Retrying, retry_if_exception, stop_after_delay, wait_exponential_jitter
 
-from . import dynamo_config
-from . import flow
-from .app import PROGRESS_SPAN_LENGTH, TransferProgress, BqRow, StreamProgressReporter, create_bq_storage_client, \
-    Execution, StreamProcessor, BqReadStream, WAIT_DEFAULT_DURATION, prepare_bq_source_table
+from . import dynamo_config, flow
+from .app import (
+    PROGRESS_SPAN_LENGTH,
+    WAIT_DEFAULT_DURATION,
+    BqReadStream,
+    BqRow,
+    Execution,
+    StreamProcessor,
+    StreamProgressReporter,
+    TransferProgress,
+    create_bq_storage_client,
+    prepare_bq_source_table,
+)
 from .flow import HandlerManager
-from .progress_monitor import RichProgressMonitor, LoggingProgressMonitor
+from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
 
-if TYPE_CHECKING:
+try:
     from mypy_boto3_dynamodb import DynamoDBClient as CoreDynamoDBClient
+except ImportError:
+    type CoreDynamoDBClient = Any
 
 type Row = Mapping[str, Any]
 
@@ -50,7 +61,7 @@ THROTTLING_ERRORS = [
 AWS_CONNECTION_PARAMS = Config(
     retries={  # type: ignore
         "max_attempts": 0,  # We will retry manually, with exponential backoff
-        "mode": "standard"
+        "mode": "standard",
     }
 )
 
@@ -60,7 +71,7 @@ logger = logging.getLogger("bunryu.dynamo")
 
 
 # Just monkey-patch it if a custom client config is needed
-def create_boto_client() -> "CoreDynamoDBClient":
+def create_boto_client() -> CoreDynamoDBClient:
     # Boto3 clients are thread-safe (but sessions are not!), see:
     # https://boto3.amazonaws.com/v1/documentation/api/latest/guide/clients.html#multithreading-or-multiprocessing-with-clients
     return boto3.client("dynamodb", config=AWS_CONNECTION_PARAMS)
@@ -75,7 +86,7 @@ def _get_dynamo_error_code(e: ClientError) -> str | None:
 class DynamoClientFactory:
     def __init__(self):
         self._lock = threading.Lock()
-        self._boto_client: "CoreDynamoDBClient | None" = None
+        self._boto_client: CoreDynamoDBClient | None = None
         self._pid: int | None = None
 
     def _create_boto_client(self) -> None:
@@ -95,7 +106,7 @@ class DynamoClientFactory:
 
 
 class DynamoClient:
-    def __init__(self, boto_client: "CoreDynamoDBClient", progress: StreamProgressReporter):
+    def __init__(self, boto_client: CoreDynamoDBClient, progress: StreamProgressReporter):
         self.progress = progress
         self.retryer = self._create_retry_policy()
         # We can refresh the client later, like every time N minutes, to avoid ExpiredTokenException
@@ -105,11 +116,14 @@ class DynamoClient:
         return Retrying(
             reraise=True,  # Reraise the original exception after all retries fail (instead of RetryError)
             sleep=self._wait_on_throttling,
-            retry=retry_if_exception(lambda e: isinstance(e, UnprocessedItemsError) or (
+            retry=retry_if_exception(
+                lambda e: isinstance(e, UnprocessedItemsError)
+                or (
                     isinstance(e, ClientError) and e.response["Error"]["Code"] in THROTTLING_ERRORS  # type: ignore
-            )),
+                )
+            ),
             stop=stop_after_delay(RETRY_STOP_AFTER),
-            wait=wait_exponential_jitter(initial=RETRY_WAIT_INIT, max=RETRY_WAIT_MAX)
+            wait=wait_exponential_jitter(initial=RETRY_WAIT_INIT, max=RETRY_WAIT_MAX),
         )
 
     def _wait_on_throttling(self, seconds):
@@ -139,7 +153,7 @@ class DynamoClient:
 
 
 def prepare_bq_storage_session(
-        source_table: bq.TableReference, /, *, gcp_project: str | None = None, max_read_streams: int | None = None
+    source_table: bq.TableReference, /, *, gcp_project: str | None = None, max_read_streams: int | None = None
 ) -> bq_storage.ReadSession:
     bq_storage_client = create_bq_storage_client()
     bq_read_req = bq_storage.ReadSession()
@@ -154,12 +168,12 @@ def prepare_bq_storage_session(
 
 
 def to_dynamo(row: BqRow) -> Row:
-    return {k: _value_to_dynamo(row[k]) for k in row.keys()}
+    return {k: _value_to_dynamo(row[k]) for k in row}
 
 
 # See https://boto3.amazonaws.com/v1/documentation/api/latest/reference/customizations/dynamodb.html#valid-dynamodb-types
 def _value_to_dynamo(value):
-    if isinstance(value, datetime.datetime) or isinstance(value, datetime.date):
+    if isinstance(value, datetime.date | datetime.datetime):
         return {"S": value.isoformat()}
     if isinstance(value, float):
         return {"N": str(value)}
@@ -200,9 +214,9 @@ def _ensure_dest_table(execution: Execution, config: dynamo_config.Destination) 
 class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
     """Decision maker for scaling up/down the number of streams currently being processed."""
 
-    def __init__(self,
-                 config: dynamo_config.DynamoTransfer, progress: TransferProgress,
-                 wait_fn: Callable[[float], None], /) -> None:
+    def __init__(
+        self, config: dynamo_config.DynamoTransfer, progress: TransferProgress, wait_fn: Callable[[float], None], /
+    ) -> None:
         self._config = config
         self._progress = progress
         self._wait = wait_fn
@@ -212,17 +226,15 @@ class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
         if len(self._progress.snapshots) == 0:
             return 0.0
         snapshots = itertools.islice(self._progress.snapshots, self._config.streams_stabilisation_window)
-        return statistics.fmean(
-            s.streams_by_state["PAUSED"] / s.streams_by_state["PROCESSING"] for s in snapshots
-        )
+        return statistics.fmean(s.streams_by_state["PAUSED"] / s.streams_by_state["PROCESSING"] for s in snapshots)
 
     def __iter__(self) -> Iterator[None]:
         while True:
             active_streams = sum(1 for s in self._progress.streams if s.is_active)
-            if active_streams >= self._config.streams_max_in_flight:
-                self._wait(CHECK_INTERVAL)
-                continue
-            elif self.throttling_rate >= self._config.throttling_threshold:
+            if (
+                active_streams >= self._config.streams_max_in_flight
+                or self.throttling_rate >= self._config.throttling_threshold
+            ):
                 self._wait(CHECK_INTERVAL)
                 continue
             yield  # Start processing the next stream
@@ -232,9 +244,9 @@ class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
 
 
 def run(
-        execution: Execution,
-        config: dynamo_config.DynamoTransfer,
-        handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]]
+    execution: Execution,
+    config: dynamo_config.DynamoTransfer,
+    handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]],
 ) -> None:
     table_ref = prepare_bq_source_table(execution, config.source)
 
@@ -252,13 +264,13 @@ def run(
     execution.register_cancellation_handler(shutting_down.set)
     stream_processor = StreamProcessor(bq_session, handler_factory, progress_events, shutting_down)
     with config.executor_factory(stream_processor) as executor:
-        for bq_stream, _ in zip(bq_session.streams, processing_limiter):
+        for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
             executor.start(BqReadStream(bq_stream))
 
 
 def start(
-        config: dynamo_config.DynamoTransfer,
-        handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]] | None = None,
+    config: dynamo_config.DynamoTransfer,
+    handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]] | None = None,
 ) -> Execution:
     return Execution.start(run, config, handler_factory or DefaultHandlerFactory(config.destination))
 
@@ -274,21 +286,19 @@ class DefaultHandlerFactory:
             # FIXME WriteFailed & WriteSuccess events
             def _write(payload: Collection[Row] | Row) -> None:
                 items = cast(Collection[Row], [payload] if isinstance(payload, Mapping) else payload)
-                requests = [{'PutRequest': {'Item': item}} for item in items]
+                requests = [{"PutRequest": {"Item": item}} for item in items]
                 dynamo_client.write_batch(self.config.table_arn, requests)
 
             with self.client_factory(progress) as dynamo_client:
                 yield _write
 
         # TODO Handle errors (wrapper)
-        return (flow.map(to_dynamo)
-                >> flow.buffer(self.config.put_max_batch_size)
-                >> write_rows())
+        return flow.map(to_dynamo) >> flow.buffer(self.config.put_max_batch_size) >> write_rows()
 
 
 @click.command()
 @click.option("--interactive/--non-interactive", default=sys.stdout.isatty())
-@click.option('--set', multiple=True)  # Like in Helm, --set key=value
+@click.option("--set", multiple=True)  # Like in Helm, --set key=value
 @click.argument("transfer_config_path", type=click.Path(exists=True, dir_okay=False))
 # TODO Accept multiple paths and merge them (like values.yaml + values_prod.yaml in Helm)
 def cli(interactive: bool, inputs: Collection[str], transfer_config_path: Path | str):

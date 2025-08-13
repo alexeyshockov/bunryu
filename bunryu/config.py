@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +26,9 @@ class QuerySource(BaseModel):
 
 type Source = TableSource | QuerySource
 
-TEMPLATE_ENV = Environment(
-    variable_start_string='${',  # ${var}
-    variable_end_string='}',
+TEMPLATE_ENV = Environment(  # noqa: S701
+    variable_start_string="${",  # ${var}
+    variable_end_string="}",
 )
 
 
@@ -49,10 +49,7 @@ def read_config_inputs_schema(file_path: Path | str) -> dict[str, Any]:
     return config.get("inputs", {})
 
 
-def read_config(
-        file_path: Path | str,
-        inputs: Mapping[str, Any] | Collection[str] | None = None
-) -> dict[str, Any]:
+def read_config(file_path: Path | str, inputs: Mapping[str, Any] | Collection[str] | None = None) -> dict[str, Any]:
     file_content = Path(file_path).read_text()
     config = yaml.safe_load(file_content)
     if "inputs" in config:

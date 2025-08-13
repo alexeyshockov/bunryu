@@ -32,7 +32,8 @@ class ThreadExecutor[T](AbstractContextManager["ThreadExecutor"]):
 
     def start(self, bq_stream_id: T, /) -> None:
         thread = threading.Thread(
-            target=self._handler, args=(bq_stream_id,),
+            target=self._handler,
+            args=(bq_stream_id,),
             daemon=True,
         )
         thread.start()

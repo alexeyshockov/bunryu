@@ -16,6 +16,7 @@ class EventView(Protocol):
     def is_set(self) -> bool: ...
 
     def wait(self, *, timeout: float | None = None) -> bool: ...
+
     """Block as long as the internal flag is false and the timeout, if given, has not expired."""
 
 
