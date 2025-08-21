@@ -9,10 +9,16 @@ from multiprocessing.connection import Connection as SharedConnection
 from multiprocessing.sharedctypes import Synchronized as SharedValue
 
 from . import _base
-from ._base import CHECK_INTERVAL, checkpoint
+from ._base import (
+    BrokenResourceError,
+    ClosedResourceError,
+    EndOfChannel,
+    checkpoint,
+    CHECK_INTERVAL,
+)
 
 
-@dc.dataclass(frozen=True, slots=True)
+@dc.dataclass(slots=True)
 class ChannelState:
     open_send_channels: SharedValue
     open_receive_channels: SharedValue
@@ -20,10 +26,9 @@ class ChannelState:
 
     def __init__(self):
         ctx = mp.get_context()
-        lock = ctx.RLock()
-        object.__setattr__(self, '_lock', lock)
-        object.__setattr__(self, 'open_send_channels', ctx.Value('i', 0, lock=lock))
-        object.__setattr__(self, 'open_receive_channels', ctx.Value('i', 0, lock=lock))
+        self._lock = ctx.RLock()
+        self.open_send_channels = ctx.Value("i", 0, lock=self._lock)
+        self.open_receive_channels = ctx.Value("i", 0, lock=self._lock)
 
     def __enter__(self) -> ChannelState:
         self._lock.acquire()
@@ -65,11 +70,11 @@ class SendChannel[T](_base.SendChannel[T]):
             if self._lock.acquire(timeout=CHECK_INTERVAL):
                 try:
                     if self._closed:
-                        raise _base.ClosedResourceError("cannot use a closed channel")
+                        raise ClosedResourceError("cannot use a closed channel")
                     self._conn.send(item)
                     return
                 except Exception as e:
-                    raise _base.BrokenResourceError("send channel is broken") from e
+                    raise BrokenResourceError("send channel is broken") from e
                 finally:
                     self._lock.release()
     
@@ -98,16 +103,16 @@ class ReceiveChannel[T](_base.ReceiveChannel[T]):
             if self._lock.acquire(timeout=timeout):
                 try:
                     if self._closed:
-                        raise _base.ClosedResourceError("cannot use a closed channel")
+                        raise ClosedResourceError("cannot use a closed channel")
                     timeout = deadline - time.monotonic()
                     if not self._conn.poll(timeout=timeout):
                         continue
                     item = self._conn.recv()
                     return item
                 except EOFError:
-                    raise _base.EndOfChannel("no more senders") from None
+                    raise EndOfChannel("no more senders") from None
                 except Exception as e:
-                    raise _base.BrokenResourceError("receive channel is broken") from e
+                    raise BrokenResourceError("receive channel is broken") from e
                 finally:
                     self._lock.release()
 

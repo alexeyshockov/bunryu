@@ -1,87 +1,94 @@
 from __future__ import annotations
 
+import dataclasses as dc
 import threading
-from collections import deque, OrderedDict
-from contextlib import contextmanager
-from typing import Any
+from collections import deque
+from typing import Self
 
 from . import _base
-
-import dataclasses as dc
+from ._base import ClosedResourceError, EndOfChannel, checkpoint, CHECK_INTERVAL
 
 
 @dc.dataclass(slots=True)
 class ChannelState[T]:
-    buffer: deque[T] = dc.field(init=False, default_factory=deque)  # Deque is thread-safe
-    open_send_channels: int = dc.field(init=False, default=0)
-    open_receive_channels: int = dc.field(init=False, default=0)
+    buffer: deque[T]  # Thread-safe
+    open_send_channels: int
+    open_receive_channels: int
+    not_empty: threading.Condition
+    _lock: threading.RLock
+
+    def __init__(self):
+        self.buffer = deque()
+        self.open_send_channels = 0
+        self.open_receive_channels = 0
+        self._lock = threading.RLock()
+        self.not_empty = threading.Condition(self._lock)
+
+    def __enter__(self) -> Self:
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        if self.open_send_channels == 0 or self.open_receive_channels == 0:
+            self.not_empty.notify_all()
+        self._lock.release()
 
 
 class Channel[T](_base.Channel[T]):
     def __init__(self):
         self._state = ChannelState[T]()
-        self._lock = threading.Lock()
-        self._not_empty = threading.Condition(self._lock)
         
     def open_receiver(self) -> ReceiveChannel[T]:
-        with self._lock:
-            self._state.open_receive_channels += 1
-            return ReceiveChannel(self._state, self._lock, self._not_empty)
+        with self._state as state:
+            state.open_receive_channels += 1
+            return ReceiveChannel(state)
     
     def open_sender(self) -> SendChannel[T]:
-        with self._lock:
-            self._state.open_send_channels += 1
-            return SendChannel(self._state, self._lock, self._not_empty)
+        with self._state as state:
+            state.open_send_channels += 1
+            return SendChannel(state)
 
 
 class SendChannel[T](_base.SendChannel[T]):
-    def __init__(self, state: ChannelState[T], lock: threading.Lock, not_empty: threading.Condition):
+    def __init__(self, state: ChannelState[T]) -> None:
         self._state = state
-        # self._lock = lock
-        self._lock = self._not_empty = not_empty
         self._closed = False
         
     def put(self, item: T, /) -> None:
-        with self._lock:
+        checkpoint()
+        with self._state as state:
             if self._closed:
-                raise _base.ClosedResourceError("cannot use a closed channel")
-            self._state.buffer.append(item)
-            self._not_empty.notify()
+                raise ClosedResourceError("send channel has been closed")
+            state.buffer.append(item)
+            state.not_empty.notify()
     
     def close(self) -> None:
-        with self._lock:
+        with self._state as state:
             if not self._closed:
                 self._closed = True
-                self._state.open_send_channels -= 1
-                # Notify all waiting receivers if no more senders
-                if self._state.open_send_channels == 0:
-                    self._not_empty.notify_all()
+                state.open_send_channels -= 1
 
 
 class ReceiveChannel[T](_base.ReceiveChannel[T]):
-    def __init__(self, state: ChannelState[T], lock: threading.Lock, not_empty: threading.Condition):
+    def __init__(self, state: ChannelState[T]) -> None:
         self._state = state
-        self._lock = lock
-        self._not_empty = not_empty
         self._closed = False
-        
-    def get(self) -> T:
-        with self._lock:
-            if self._closed:
-                raise _base.ClosedResourceError("cannot use a closed channel")
-            while len(self._state.buffer) == 0:
-                if self._state.open_send_channels == 0:
-                    raise _base.EndOfChannel("no more senders")
-                self._not_empty.wait()
-                if self._closed:
-                    raise _base.ClosedResourceError("Channel was closed while waiting")
 
-            return self._state.buffer.popleft()
+    def get(self) -> T:
+        while True:
+            if self._closed:
+                raise ClosedResourceError("receive channel has been closed")
+            checkpoint()
+            try:
+                return self._state.buffer.popleft()
+            except IndexError:
+                with self._state as state:
+                    if state.open_send_channels == 0:
+                        raise EndOfChannel("no more senders")
+                    state.not_empty.wait(timeout=CHECK_INTERVAL)
     
     def close(self) -> None:
-        with self._lock:
+        with self._state as state:
             if not self._closed:
                 self._closed = True
-                self._state.open_receive_channels -= 1
-                # Wake up any waiting threads
-                self._not_empty.notify_all()
+                state.open_receive_channels -= 1
