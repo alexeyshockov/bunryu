@@ -7,21 +7,32 @@ import time
 from collections.abc import Iterator, Iterable
 from concurrent.futures import Future, wait as wait_futures
 from contextlib import contextmanager, AbstractContextManager
-from typing import Protocol, overload, Any
+from typing import Protocol, overload, Any, Self
 
 CHECK_INTERVAL = 0.1  # seconds, sleep time between cancellation checks
 
 
-# class QueueReader[T](Protocol):
-#     # queue.Empty if timeout expires
-#     def get(self, *, timeout: float | None = None) -> T: ...
-#
-#
-# class QueueWriter[T](Protocol):
-#     def put(self, item: T, /) -> None: ...
+# Unbounded queue (FIFO) for sending and receiving items of type T
+class Channel[T](Protocol):
+    def open_receiver(self) -> ReceiveChannel[T]: ...
+
+    def open_sender(self) -> SendChannel[T]: ...
 
 
 class ReceiveChannel[T](Protocol):
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+    def __iter__(self) -> Iterator[T]:
+        while True:
+            try:
+                yield self.get()
+            except EndOfChannel:
+                break
+
     # Raises:
     # EndOfChannel – if the sender has been closed cleanly, and no more objects are coming. This is not an error condition.
     # ClosedResourceError – if you previously closed this ReceiveChannel object.
@@ -32,18 +43,18 @@ class ReceiveChannel[T](Protocol):
 
 
 class SendChannel[T](Protocol):
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
     # Raises:
     # BrokenResourceError – if something has gone wrong, and the channel is broken. For example, you may get this if the receiver has already been closed.
     # ClosedResourceError – if you previously closed this SendChannel object, or if another task closes it while send() is running.
     def put(self, item: T, /) -> None: ...
 
     def close(self) -> None: ...
-
-
-class Channel[T](Protocol):
-    def open_receiver(self) -> ReceiveChannel[T]: ...
-
-    def open_sender(self) -> SendChannel[T]: ...
 
 
 class BrokenResourceError(Exception):

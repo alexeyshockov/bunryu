@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import contextvars
 import functools
-import queue
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 
-from . import cancel_scope, QueueReader, QueueWriter
+from . import cancel_scope
 from ._base import CancelScope, FutureView, checkpoint, ensure_tasks_completion, is_cancelled, wait, wait_forever
 
 __all__ = [
