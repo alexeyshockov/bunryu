@@ -17,28 +17,28 @@ dependencies = [
     "humanize ~=4.10",
 ]
 
-[build-system]
+[build-system]  # See also https://docs.astral.sh/uv/guides/package/
 requires = ["hatchling ~=1.25", "hatch-vcs ~=0.5"]
 build-backend = "hatchling.build"
-# See also https://docs.astral.sh/uv/guides/package/
 
 [tool.hatch.version]
 source = "vcs"
 
 [project.scripts]
-bq2dynamo = "bunryu.dest.dynamo:cli"
-bq2postgres = "bunryu.dest.postgres:cli"
-bq2bq = "bunryu.dest.bigquery:cli"
+bq2dynamo = "bunryu.dynamo:cli"
+bq2postgres = "bunryu.postgres:cli"
+bq2bq = "bunryu.bigquery:cli"
 
 [project.optional-dependencies]
 dynamo = [
     "boto3 ~=1.38",
     "tenacity >=8.2,<10.0",
 ]
-postgres = [
-    "psycopg[pool] ~=3.1",
-    "pgvector",
-]
+#postgres = [
+#    "psycopg[pool] ~=3.1",
+#    "pyarrow >=20.0", # ADBC
+#    "pgvector",
+#]
 
 [dependency-groups]
 dev = [
@@ -62,6 +62,15 @@ unit-tests = [
 [tool.pyright]
 include = ["bunryu"]
 
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = [
+    "tests",
+]
+python_files = [
+    "*.py",
+]
+
 [tool.ruff]
 line-length = 120
 format.docstring-code-format = true
@@ -77,9 +86,6 @@ select = [
     "Q",  # flake8-quotes
     "UP",  # pyupgrade
     "YTT",  # flake8-2020
-    # TODO Uncomment after adding annotations to all modules
-    # All "ANN" rules are covered by mypy, except "ANN204"
-#    "ANN204",  # Missing return type annotation for special method ...
     "ASYNC",  # flake8-async
     "S",  # flake8-bandit
     "BLE",  # flake8-blind-except
@@ -114,23 +120,11 @@ select = [
 
 ignore = [
     "RUF022",  # `__all__` is not sorted
-#    "PGH003", "PGH004",  # Use specific rule codes when ignoring type issues
-#    "RUF005",
     "PERF203",  # Enforced for Python versions prior to 3.11, which introduced "zero-cost" exception handling
 #    "TID252",  # Prefer absolute imports over relative imports from parent modules
     "S101",  # Use of `assert` detected
-#    "S311",  # Standard pseudo-random generators are not suitable for cryptographic purposes
-#    "B011",  # Do not `assert False`
     "SIM105",  # Use `contextlib.suppress(GeneratorExit)` instead of `try`-`except`-`pass`
-#    # TODO Remove when we drop support for Python <=3.10
-#    "SIM117",  # Use a single `with` statement with multiple contexts
-#    "PLR0913",  # Too many arguments in function definition
-#    "PLR2004",  # Magic value used in comparison
-#    # TODO Reduce complexity
-#    "PLR0911", "PLR0912", "PLR0915",  # Too many ...
     # Too many false positives
-#    "PLW2901",  # ... loop variable ... overwritten by assignment target
     "TRY003",  # Avoid specifying long messages outside the exception class
     "TRY400",  # Use `logging.exception` instead of `logging.error`
-#    "RUF012",  # Mutable class attributes should be annotated with `typing.ClassVar`
 ]

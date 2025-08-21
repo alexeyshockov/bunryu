@@ -21,11 +21,26 @@ uv run -m bq_to_dynamo sample_transfer.yaml
 
 ![Sample run](screenshot_sample_run.png)
 
+## Usage (as a library)
+
+TBD
+
+## Configuration
+
+### Source table or source query
+
+TBD
+
+### Destination (DynamoDB)
+
+TBD
+
 ## Roadmap
 
-- [ ] More examples
 - [ ] Configurable handles (a handler can be specified in the config file, like `your_app.transfer:RowHandlerFactory`)
 - [ ] Support source columns selection & filtering (translates directly BigQuery Storage API)
 - [ ] AWS federated auth (common case, when running in Google Cloud)
+- [ ] Dynamic DynamoDB table name (row values can be used to construct the table name)
 - [ ] Docker image
-- [ ] Airflow task example
+- [ ] More examples
+  - [ ] Airflow task

@@ -8,7 +8,7 @@ import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -19,10 +19,9 @@ from boto3.dynamodb.types import TypeSerializer
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from google.cloud import bigquery as bq
-from google.cloud.bigquery_storage_v1 import types as bq_storage
 from tenacity import Retrying, retry_if_exception, stop_after_delay, wait_exponential_jitter
 
-from . import dynamo_config, flow
+from . import dynamo_config, flow, threadtools
 from .app import (
     PROGRESS_SPAN_LENGTH,
     WAIT_DEFAULT_DURATION,
@@ -32,8 +31,7 @@ from .app import (
     StreamProcessor,
     StreamProgressReporter,
     TransferProgress,
-    create_bq_storage_client,
-    prepare_bq_source_table,
+    prepare_bq_source_table, create_bq_client, prepare_bq_storage_session,
 )
 from .flow import HandlerManager
 from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
@@ -77,7 +75,7 @@ def create_boto_client() -> CoreDynamoDBClient:
     return boto3.client("dynamodb", config=AWS_CONNECTION_PARAMS)
 
 
-def _get_dynamo_error_code(e: ClientError) -> str | None:
+def _get_dynamo_error_code(e: BaseException) -> str | None:
     if isinstance(e, ClientError):
         return e.response["Error"]["Code"]  # type: ignore
     return None
@@ -117,10 +115,7 @@ class DynamoClient:
             reraise=True,  # Reraise the original exception after all retries fail (instead of RetryError)
             sleep=self._wait_on_throttling,
             retry=retry_if_exception(
-                lambda e: isinstance(e, UnprocessedItemsError)
-                or (
-                    isinstance(e, ClientError) and e.response["Error"]["Code"] in THROTTLING_ERRORS  # type: ignore
-                )
+                lambda e: isinstance(e, UnprocessedItemsError) or _get_dynamo_error_code(e) in THROTTLING_ERRORS
             ),
             stop=stop_after_delay(RETRY_STOP_AFTER),
             wait=wait_exponential_jitter(initial=RETRY_WAIT_INIT, max=RETRY_WAIT_MAX),
@@ -152,21 +147,6 @@ class DynamoClient:
                     raise UnprocessedItemsError()
 
 
-def prepare_bq_storage_session(
-    source_table: bq.TableReference, /, *, gcp_project: str | None = None, max_read_streams: int | None = None
-) -> bq_storage.ReadSession:
-    bq_storage_client = create_bq_storage_client()
-    bq_read_req = bq_storage.ReadSession()
-    bq_read_req.table = source_table.to_bqstorage()
-    bq_read_req.data_format = bq_storage.DataFormat.AVRO
-    bq_session = bq_storage_client.create_read_session(
-        parent=gcp_project or f"projects/{source_table.project}",
-        read_session=bq_read_req,
-        max_stream_count=max_read_streams,
-    )
-    return bq_session
-
-
 def to_dynamo(row: BqRow) -> Row:
     return {k: _value_to_dynamo(row[k]) for k in row}
 
@@ -184,42 +164,66 @@ class UnprocessedItemsError(Exception):
     pass
 
 
-def _ensure_dest_table(execution: Execution, config: dynamo_config.Destination) -> None:
-    def _ensure_table_status(table_status: str | None) -> None:
+def prepare_source_variations(
+    source_table: bq.TableReference, config: dynamo_config.DynamoTransfer,
+    columns: Collection[str] = (),
+) -> Iterable[Row]:
+    assert columns, "At least one column must be specified to get the source variations"
+    source_config = config.source
+    bq_client = create_bq_client(source_config.project)
+    columns_part = ", ".join(columns)
+    query_job = bq_client.query(f"""
+SELECT {columns_part} 
+FROM `{source_table.project}.{source_table.dataset_id}.{source_table.table_id}` 
+GROUP BY {columns_part}
+""")
+    return query_job.result()
+
+
+def _ensure_dest_tables(execution: Execution, config: dynamo_config.Destination) -> None:
+    def ensure_active_table(table_name: str, table_status: str | None) -> None:
         if table_status is None:
             try:
-                boto_resp = boto_client.describe_table(TableName=config.table_arn)
+                boto_resp = boto_client.describe_table(TableName=table_name)
                 table_status = boto_resp["Table"].get("TableStatus", "UNKNOWN")
             except ClientError as e:
-                if _get_dynamo_error_code(e) == "ResourceNotFoundException":
-                    match config.if_not_exists:
-                        case dynamo_config.FailIfNotExists():
-                            raise
-                        case dynamo_config.CreateIfNotExists(params=params):
-                            boto_resp = boto_client.create_table(TableName=config.table_arn, **params)
-                            table_status = boto_resp["TableDescription"].get("TableStatus", "UNKNOWN")
+                if _get_dynamo_error_code(e) != "ResourceNotFoundException":
+                    raise
+                match config.if_not_exists:
+                    case dynamo_config.FailIfNotExists():
+                        raise
+                    case dynamo_config.CreateIfNotExists(params=params):
+                        boto_resp = boto_client.create_table(TableName=table_name, **params)
+                        table_status = boto_resp["TableDescription"].get("TableStatus", "UNKNOWN")
         if table_status == "ACTIVE":
             return
         if table_status != "CREATING":
             raise RuntimeError(f"Destination table {config.table_arn} is in unexpected state: {table_status}")
         while table_status == "CREATING":
-            execution.wait()
+            execution.wait(CHECK_INTERVAL)
             boto_resp = boto_client.describe_table(TableName=config.table_arn)
-            _ensure_table_status(boto_resp["Table"].get("TableStatus", "UNKNOWN"))
+            ensure_active_table(table_name, boto_resp["Table"].get("TableStatus", "UNKNOWN"))
 
     boto_client = create_boto_client()
-    return _ensure_table_status(None)
+    if isinstance(config, dynamo_config.StaticDestination):
+        return ensure_active_table(config.table, None)
+    else:
+        # For dynamic destinations, we need to ensure that the table exists for each row
+        for row in execution.transfer.streams:
+            table_name = config.table_for(row)
+            if not table_name:
+                raise ValueError(f"Destination table name is not specified for row: {row}")
+            ensure_active_table(table_name, None)
 
 
 class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
     """Decision maker for scaling up/down the number of streams currently being processed."""
 
     def __init__(
-        self, config: dynamo_config.DynamoTransfer, progress: TransferProgress, wait_fn: Callable[[float], None], /
+        self, config: dynamo_config.DynamoTransfer, progress: TransferProgress, /
     ) -> None:
         self._config = config
         self._progress = progress
-        self._wait = wait_fn
 
     @property
     def throttling_rate(self):
@@ -235,12 +239,12 @@ class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
                 active_streams >= self._config.streams_max_in_flight
                 or self.throttling_rate >= self._config.throttling_threshold
             ):
-                self._wait(CHECK_INTERVAL)
+                threadtools.wait(CHECK_INTERVAL)
                 continue
             yield  # Start processing the next stream
             if active_streams < self._config.streams_start:
                 continue  # Start the initial number of streams immediately
-            self._wait(self._config.streams_stabilisation_window)
+            threadtools.wait(self._config.streams_stabilisation_window)
 
 
 def run(
@@ -251,20 +255,18 @@ def run(
     table_ref = prepare_bq_source_table(execution, config.source)
 
     _ensure_dest_table(execution, config.destination)
-    bq_session = prepare_bq_storage_session(table_ref)
+    bq_session = prepare_bq_storage_session(table_ref, config.source)
 
     progress_events, progress_events_reader = config.executor_factory.create_queue()
 
     execution.transfer = progress = TransferProgress(bq_session, progress_events_reader)
     progress.start()
 
-    processing_limiter = StreamsLimiter(config, progress, execution.wait)
+    processing_limiter = StreamsLimiter(config, progress)
 
-    shutting_down = config.executor_factory.create_event()
-    execution.register_cancellation_handler(shutting_down.set)
-    stream_processor = StreamProcessor(bq_session, handler_factory, progress_events, shutting_down)
-    with config.executor_factory(stream_processor) as executor:
-        for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
+    stream_processor = StreamProcessor(bq_session, handler_factory, progress_events)
+    with config.executor_factory.create(stream_processor) as executor:
+        for bq_stream, _ in zip(bq_session.streams, processing_limiter):
             executor.start(BqReadStream(bq_stream))
 
 
@@ -298,6 +300,8 @@ class DefaultHandlerFactory:
 
 @click.command()
 @click.option("--interactive/--non-interactive", default=sys.stdout.isatty())
+# TODO Support environment variable for it, like BUNRYU_INPUTS="key1=value1,key2=value2", see
+# https://click.palletsprojects.com/en/stable/options/#multiple-options-from-environment-values
 @click.option("--set", multiple=True)  # Like in Helm, --set key=value
 @click.argument("transfer_config_path", type=click.Path(exists=True, dir_okay=False))
 # TODO Accept multiple paths and merge them (like values.yaml + values_prod.yaml in Helm)

@@ -1,6 +1,9 @@
 import logging
 from importlib.metadata import PackageNotFoundError, version
 
+from . import concurrent
+from .concurrent import threadtools
+
 try:
     __version__ = version("bunryu")
 except PackageNotFoundError:
@@ -8,7 +11,7 @@ except PackageNotFoundError:
     __version__ = "0.0.0.dev1"
 
 
-__all__ = ["__version__"]
+__all__ = ["__version__", "concurrent", "threadtools"]
 
 
 # Set up logging according to the best practices:

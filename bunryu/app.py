@@ -157,11 +157,11 @@ class Execution:
         self._cancellation_handlers.append(handler)
 
 
-def prepare_bq_source_table(execution: Execution, source: config.Source, /) -> bq.TableReference:
-    if isinstance(source, config.QuerySource):
+def prepare_bq_source_table(execution: Execution, source_config: config.Source, /) -> bq.TableReference:
+    if isinstance(source_config, config.QuerySource):
         execution.change_state("Preparing source table from the query...")
-        bq_client = create_bq_client(source.project)
-        execution.source = query_job = bq_client.query(source.query)
+        bq_client = create_bq_client(source_config.project)
+        execution.source = query_job = bq_client.query(source_config.query)
 
         while not query_job.done():
             execution.wait()  # To respect the cancellation
@@ -174,7 +174,23 @@ def prepare_bq_source_table(execution: Execution, source: config.Source, /) -> b
         assert table_ref
         return table_ref
     else:
-        return source.table_ref
+        return source_config.table_ref
+
+
+def prepare_bq_storage_session(
+    source_table: bq.TableReference, source_config: config.Source, /
+) -> bq_storage.ReadSession:
+    bq_storage_client = create_bq_storage_client()
+    bq_read_req = bq_storage.ReadSession()
+    bq_read_req.table = source_table.to_bqstorage()
+    bq_read_req.data_format = bq_storage.DataFormat.AVRO
+    bq_read_req.read_options.selected_fields = list(source_config.select_columns)
+    bq_session = bq_storage_client.create_read_session(
+        parent=source_config.project,
+        read_session=bq_read_req,
+        max_stream_count=source_config.max_read_streams,
+    )
+    return bq_session
 
 
 @dc.dataclass(slots=True, kw_only=True)
@@ -429,19 +445,17 @@ class StreamProgressReporter:
 
 
 class StreamProcessor:
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         bq_session: bq_storage.ReadSession,
         handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]],
         progress_events: QueueWriter[StreamProgressEvent],
-        shutting_down: EventView,
         bq_storage_client_factory: Callable[[], AbstractContextManager[BigQueryReadClient]] | None = None,
         exc_formatter: Callable[[Exception], tuple[str, str]] | None = None,
     ) -> None:
         self.bq_session = bq_session
         self.handler_factory = handler_factory
         self.progress_events = progress_events
-        self.shutting_down = shutting_down
         self.bq_storage_client_factory = bq_storage_client_factory or BqReadClientFactory()
         self.exc_formatter = exc_formatter or (lambda e: (type(e).__name__, str(e)))
         """Format exception for reporting (so it can displayed in the UI/logs and sent over the wire)."""
