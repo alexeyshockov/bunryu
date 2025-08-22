@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Sequence, Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -93,10 +93,13 @@ def parse_attrs(template: str) -> Iterable[tuple[str, ...]]:
 
 if __name__ == "__main__":
     from icecream import ic
+
     # Example usage
     template_str_ok = "${ obj1.first_name | upper } / ${ obj1.last_name | lower } ( ${obj2.age} )"
     template_str_ok_complex = "${ obj1.first_name | upper } / ${ obj1.last_name | lower } ( ${obj2.meta.age} )"
-    template_str_err = "${ obj1.first_name | upper } / ${ obj1.last_name | lower } ( ${obj2.age} ) with ${obj1.address.child_name}"
+    template_str_err = (
+        "${ obj1.first_name | upper } / ${ obj1.last_name | lower } ( ${obj2.age} ) with ${obj1.address.child_name}"
+    )
     # ic(parse_obj_primitive_attrs(template_str_ok, obj_name="obj1"))
     # ic(parse_obj_primitive_attrs(template_str_ok_complex, obj_name="obj1"))
     # ic(parse_obj_primitive_attrs(template_str_err, obj_name="obj1"))
@@ -108,6 +111,5 @@ if __name__ == "__main__":
     ic(dict(itertools.groupby(parse_attrs(template_str_err), key=lambda x: x[0])))
 
     render_err = TEMPLATE_ENV.from_string(template_str_err).render(
-        obj1={"first_name": "John", "last_name": "Doe"},
-        obj2={"age": 30, "meta": {"age": 60}}
+        obj1={"first_name": "John", "last_name": "Doe"}, obj2={"age": 30, "meta": {"age": 60}}
     )

@@ -6,8 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from .config import read_config, Source
 from .concurrent.executor import ThreadExecutor, WorkerThreadExecutor
+from .config import Source, read_config
 
 type Destination = StaticDestination | DynamicDestination
 

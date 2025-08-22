@@ -9,13 +9,7 @@ from multiprocessing.connection import Connection as SharedConnection
 from multiprocessing.sharedctypes import Synchronized as SharedValue
 
 from . import _base
-from ._base import (
-    BrokenResourceError,
-    ClosedResourceError,
-    EndOfChannel,
-    checkpoint,
-    CHECK_INTERVAL,
-)
+from ._base import CHECK_INTERVAL, BrokenResourceError, ClosedResourceError, EndOfChannel, checkpoint
 
 
 @dc.dataclass(slots=True)
@@ -45,12 +39,12 @@ class Channel[T](_base.Channel[T]):
         self._reader, self._writer = connection.Pipe(duplex=False)
         self._rlock, self._wlock = ctx.Lock(), ctx.Lock()
         self._state = ChannelState()
-        
+
     def open_receiver(self) -> ReceiveChannel[T]:
         with self._state as state:
             state.open_receive_channels.value += 1
         return ReceiveChannel(self._reader, self._rlock, self._state)
-    
+
     def open_sender(self) -> SendChannel[T]:
         with self._state as state:
             state.open_send_channels.value += 1
@@ -63,7 +57,7 @@ class SendChannel[T](_base.SendChannel[T]):
         self._lock = lock
         self._state = state
         self._closed = False
-        
+
     def put(self, item: T, /) -> None:
         while True:
             checkpoint()
@@ -77,7 +71,7 @@ class SendChannel[T](_base.SendChannel[T]):
                     raise BrokenResourceError("send channel is broken") from e
                 finally:
                     self._lock.release()
-    
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True
@@ -93,7 +87,7 @@ class ReceiveChannel[T](_base.ReceiveChannel[T]):
         self._conn = conn
         self._lock = lock
         self._closed = False
-        
+
     def get(self) -> T:
         while True:
             checkpoint()

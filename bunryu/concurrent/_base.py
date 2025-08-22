@@ -4,10 +4,11 @@ import contextvars
 import random
 import threading
 import time
-from collections.abc import Iterator, Iterable
-from concurrent.futures import Future, wait as wait_futures
-from contextlib import contextmanager, AbstractContextManager
-from typing import Protocol, overload, Any, Self
+from collections.abc import Iterable, Iterator
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_futures
+from contextlib import AbstractContextManager, contextmanager
+from typing import Any, Protocol, Self, overload
 
 CHECK_INTERVAL = 0.1  # seconds, sleep time between cancellation checks
 
@@ -112,6 +113,7 @@ def checkpoint() -> None:
 @overload
 def wait(duration: float, /) -> None: ...
 
+
 @overload
 def wait(duration_min: float, duration_max: float, /) -> None: ...
 
@@ -205,21 +207,24 @@ def ensure_tasks_completion(tg_scope: CancelScope, tg_tasks: Iterable[Future[Any
     try:
         yield
     except TaskCancelledError:
-        _, errors = BaseExceptionGroup("Unhandled exceptions in a task group",
-                                       list(wait_tasks())).split(TaskCancelledError)
+        _, errors = BaseExceptionGroup("Unhandled exceptions in a task group", list(wait_tasks())).split(
+            TaskCancelledError
+        )
         if errors:
             raise errors from None
         else:
             raise
     except BaseException as exc:
         tg_scope.cancel()
-        _, errors = BaseExceptionGroup("Unhandled exceptions in a task group",
-                                       [exc, *wait_tasks()]).split(TaskCancelledError)
+        _, errors = BaseExceptionGroup("Unhandled exceptions in a task group", [exc, *wait_tasks()]).split(
+            TaskCancelledError
+        )
         assert errors
         raise errors from None
     else:
-        cancellations, errors = BaseExceptionGroup("Unhandled exceptions in a task group",
-                                                   list(wait_tasks())).split(TaskCancelledError)
+        cancellations, errors = BaseExceptionGroup("Unhandled exceptions in a task group", list(wait_tasks())).split(
+            TaskCancelledError
+        )
         if errors:
             raise errors from None
         if cancellations:

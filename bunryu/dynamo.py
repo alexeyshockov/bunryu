@@ -8,7 +8,7 @@ import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -31,7 +31,9 @@ from .app import (
     StreamProcessor,
     StreamProgressReporter,
     TransferProgress,
-    prepare_bq_source_table, create_bq_client, prepare_bq_storage_session,
+    create_bq_client,
+    prepare_bq_source_table,
+    prepare_bq_storage_session,
 )
 from .flow import HandlerManager
 from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
@@ -165,7 +167,8 @@ class UnprocessedItemsError(Exception):
 
 
 def prepare_source_variations(
-    source_table: bq.TableReference, config: dynamo_config.DynamoTransfer,
+    source_table: bq.TableReference,
+    config: dynamo_config.DynamoTransfer,
     columns: Collection[str] = (),
 ) -> Iterable[Row]:
     assert columns, "At least one column must be specified to get the source variations"
@@ -219,9 +222,7 @@ def _ensure_dest_tables(execution: Execution, config: dynamo_config.Destination)
 class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
     """Decision maker for scaling up/down the number of streams currently being processed."""
 
-    def __init__(
-        self, config: dynamo_config.DynamoTransfer, progress: TransferProgress, /
-    ) -> None:
+    def __init__(self, config: dynamo_config.DynamoTransfer, progress: TransferProgress, /) -> None:
         self._config = config
         self._progress = progress
 
@@ -266,7 +267,7 @@ def run(
 
     stream_processor = StreamProcessor(bq_session, handler_factory, progress_events)
     with config.executor_factory.create(stream_processor) as executor:
-        for bq_stream, _ in zip(bq_session.streams, processing_limiter):
+        for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
             executor.start(BqReadStream(bq_stream))
 
 

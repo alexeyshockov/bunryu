@@ -45,8 +45,8 @@ def _to_thread[**P](target: Callable[P, object]) -> Callable[P, Future[None]]:
         target_execution = Future()
         exec_context = contextvars.copy_context()
         threading.Thread(  # Thread pool option, later
-            target=exec_context.run, args=(run_target, target_execution) + args, kwargs=kwargs,
-            daemon=True).start()
+            target=exec_context.run, args=(run_target, target_execution) + args, kwargs=kwargs, daemon=True
+        ).start()
         return target_execution
 
     def run_target(target_execution: Future[None], *args: P.args, **kwargs: P.kwargs) -> None:
@@ -70,8 +70,8 @@ def to_thread[**P](target: Callable[P, object]) -> Callable[P, FutureView]:
         target_execution = _TaskExecution(CancelScope())
         exec_context = contextvars.copy_context()
         threading.Thread(  # Thread pool option, later
-            target=exec_context.run, args=(run_target, target_execution) + args, kwargs=kwargs,
-            daemon=True).start()
+            target=exec_context.run, args=(run_target, target_execution) + args, kwargs=kwargs, daemon=True
+        ).start()
         return target_execution
 
     def run_target(target_execution: _TaskExecution, *args: P.args, **kwargs: P.kwargs) -> None:

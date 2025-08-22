@@ -5,15 +5,13 @@ import multiprocessing as mp
 import os
 import queue
 import signal
-from collections.abc import Callable, Sequence, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from typing import Any
 
-from anyio.lowlevel import checkpoint
-
-from . import threadtools, _process
-from ._base import QueueWriter, QueueReader, CancelScope, ensure_tasks_completion, TaskCancelledError, CHECK_INTERVAL
+from . import _process, threadtools
+from ._base import CHECK_INTERVAL, CancelScope, QueueReader, QueueWriter, TaskCancelledError, ensure_tasks_completion
 
 __all__ = ["ThreadExecutor", "WorkerThreadExecutor"]
 
@@ -102,8 +100,9 @@ class WorkerThreadExecutor[T]:
                 workers.complete()  # Only if there is no exception from yield
                 tg.scope.cancel()  # Stop all the observers
 
-    def __init__(self, scope: CancelScope,
-                 workers: Sequence[RemoteWorker[T]], work_items: dict[int, Future[None]]) -> None:
+    def __init__(
+        self, scope: CancelScope, workers: Sequence[RemoteWorker[T]], work_items: dict[int, Future[None]]
+    ) -> None:
         assert len(workers) > 0
         self._scope = scope
         self._workers = workers
@@ -119,8 +118,7 @@ class WorkerThreadExecutor[T]:
 
     def start(self, item: T, /) -> None:
         threadtools.checkpoint()
-        self._workers[self._next_worker_index].input.put(
-            WorkItem(self._next_work_item_id, item))
+        self._workers[self._next_worker_index].input.put(WorkItem(self._next_work_item_id, item))
         task = self._work_items[self._next_work_item_id] = Future()
         task.set_running_or_notify_cancel()
         self._next_work_item_id += 1
@@ -188,10 +186,12 @@ class WorkItemFaulted[T](WorkItemCompleted):
 
 
 class Worker[T]:
-    def __init__(self,
-                 input_q: QueueReader[WorkItem[T] | WorkCompleted],  # WorkCompleted, WorkCancelled
-                 results_q: QueueWriter[WorkItemCompleted],  # WorkItemCompleted, WorkItemCanceled, WorkItemFaulted
-                 handler: Callable[[T], None]) -> None:
+    def __init__(
+        self,
+        input_q: QueueReader[WorkItem[T] | WorkCompleted],  # WorkCompleted, WorkCancelled
+        results_q: QueueWriter[WorkItemCompleted],  # WorkItemCompleted, WorkItemCanceled, WorkItemFaulted
+        handler: Callable[[T], None],
+    ) -> None:
         self._input = input_q
         self._results = results_q
         self._handler = handler
