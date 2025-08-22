@@ -1,8 +1,7 @@
 import multiprocessing as mp
 import time
-import pytest
+
 from bunryu.concurrent import _process as process_channels
-from bunryu.concurrent import _base
 from bunryu.concurrent._base import ClosedResourceError, EndOfChannel
 
 
@@ -32,7 +31,7 @@ def test_basic_send_receive():
     
     send_channel = channel.open_sender()
     receive_channel = channel.open_receiver()
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     
     sender = mp.Process(target=sender_task, args=(send_channel,))
     receiver = mp.Process(target=receiver_task, args=(receive_channel, results_queue))
@@ -71,7 +70,7 @@ def test_multiple_senders_single_receiver():
     # Create channels
     send_channels = [channel.open_sender() for _ in range(3)]
     receive_channel = channel.open_receiver()
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     
     # Start sender processes
     senders = []
@@ -124,7 +123,7 @@ def test_single_sender_multiple_receivers():
     # Create channels
     send_channel = channel.open_sender()
     receive_channels = [channel.open_receiver() for _ in range(3)]
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     
     # Start sender process
     sender = mp.Process(target=send_messages, args=(send_channel,))
@@ -185,7 +184,7 @@ def test_end_of_channel():
     # Create channels
     send_channels = [channel.open_sender() for _ in range(2)]
     receive_channel = channel.open_receiver()
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     
     # Start sender processes
     senders = []
@@ -233,7 +232,7 @@ def test_closed_channel_errors():
     
     # Test closed sender
     send_channel = channel.open_sender()
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     p = mp.Process(target=test_closed_sender, args=(send_channel, results_queue))
     p.start()
     p.join()
@@ -241,7 +240,7 @@ def test_closed_channel_errors():
     
     # Test closed receiver
     receive_channel = channel.open_receiver()
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     p = mp.Process(target=test_closed_receiver, args=(receive_channel, results_queue))
     p.start()
     p.join()
@@ -278,7 +277,7 @@ def test_no_receivers_buffering():
     
     # Now open receiver and verify it gets buffered items
     receive_channel = channel.open_receiver()
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     receiver = mp.Process(target=receiver_task, args=(receive_channel, results_queue))
     receiver.start()
     receiver.join()
@@ -315,9 +314,9 @@ def test_blocking_receive():
     # Create channels and queues
     send_channel = channel.open_sender()
     receive_channel = channel.open_receiver()
-    results_queue = mp.Queue()
-    ready_queue = mp.Queue()
-    delay_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
+    ready_queue = mp.SimpleQueue()
+    delay_queue = mp.SimpleQueue()
     
     # Start receiver first (will block)
     receiver = mp.Process(target=receiver_task, args=(receive_channel, results_queue, ready_queue))
@@ -372,7 +371,7 @@ def test_concurrent_stress():
     receive_channels = [channel.open_receiver() for _ in range(num_receivers)]
     
     # Create results queue
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     
     # Start all processes
     processes = []
@@ -426,7 +425,7 @@ def test_channel_cleanup():
     for _ in range(5):
         send_channel = channel.open_sender()
         receive_channel = channel.open_receiver()
-        results_queue = mp.Queue()
+        results_queue = mp.SimpleQueue()
         
         p = mp.Process(target=single_exchange, args=(send_channel, receive_channel, results_queue))
         p.start()
@@ -444,15 +443,14 @@ def test_channel_cleanup():
     
     # Should get EndOfChannel since no senders are open
     def check_end_of_channel(receive_channel, results_queue):
-        try:
-            receive_channel.get()
-            results_queue.put("no exception")
-        except EndOfChannel:
-            results_queue.put("got EndOfChannel")
-        finally:
-            receive_channel.close()
+        with receive_channel:
+            try:
+                receive_channel.get()
+                results_queue.put("no exception")
+            except EndOfChannel:
+                results_queue.put("got EndOfChannel")
     
-    results_queue = mp.Queue()
+    results_queue = mp.SimpleQueue()
     p = mp.Process(target=check_end_of_channel, args=(receive_channel, results_queue))
     p.start()
     p.join()

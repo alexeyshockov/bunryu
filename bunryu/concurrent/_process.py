@@ -70,7 +70,7 @@ class SendChannel[T](_base.SendChannel[T]):
             if self._lock.acquire(timeout=CHECK_INTERVAL):
                 try:
                     if self._closed:
-                        raise ClosedResourceError("cannot use a closed channel")
+                        raise ClosedResourceError("send channel has been closed")
                     self._conn.send(item)
                     return
                 except Exception as e:
@@ -83,7 +83,6 @@ class SendChannel[T](_base.SendChannel[T]):
             self._closed = True
             with self._state as state:
                 state.open_send_channels.value -= 1
-                # If this was the last sender, close the connection
                 if state.open_send_channels.value == 0:
                     self._conn.close()
 
@@ -103,7 +102,7 @@ class ReceiveChannel[T](_base.ReceiveChannel[T]):
             if self._lock.acquire(timeout=timeout):
                 try:
                     if self._closed:
-                        raise ClosedResourceError("cannot use a closed channel")
+                        raise ClosedResourceError("receive channel has been closed")
                     timeout = deadline - time.monotonic()
                     if not self._conn.poll(timeout=timeout):
                         continue
@@ -121,6 +120,5 @@ class ReceiveChannel[T](_base.ReceiveChannel[T]):
             self._closed = True
             with self._state as state:
                 state.open_receive_channels.value -= 1
-                # If this was the last receiver, close the connection
                 if state.open_receive_channels.value == 0:
                     self._conn.close()
