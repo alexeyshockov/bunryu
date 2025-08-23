@@ -13,6 +13,13 @@ from typing import Any, Protocol, Self, overload
 CHECK_INTERVAL = 0.1  # seconds, sleep time between cancellation checks
 
 
+def enable_multiprocessing() -> None:
+    import multiprocessing as mp
+
+    mp.set_start_method("spawn")
+    # TODO mp.Condition
+
+
 # Unbounded queue (FIFO) for sending and receiving items of type T
 class Channel[T](Protocol):
     def open_receiver(self) -> ReceiveChannel[T]: ...
@@ -82,15 +89,17 @@ class Event(EventView, Protocol):
     def set(self): ...
 
 
-class FutureView(Protocol):
-    # FIXME Better name
-    def wait(self, *, timeout: float | None = None) -> None: ...
+class FutureView[T](Protocol):
+    @property
+    def result(self, *, timeout: float | None = None) -> T: ...
 
     @property
-    def is_completed(self) -> bool: ...
+    def exception(self, *, timeout: float | None = None) -> BaseException | None: ...
 
-    @property
-    def scope(self) -> CancelScope: ...
+    def done(self) -> bool: ...
+
+    # @property
+    # def scope(self) -> CancelScope: ...
 
 
 # FIFO queue of active cancel scopes
@@ -118,6 +127,7 @@ def wait(duration: float, /) -> None: ...
 def wait(duration_min: float, duration_max: float, /) -> None: ...
 
 
+# TODO Use threading.Condition
 def wait(duration_min: float, duration_max: float | None = None) -> None:
     duration = duration_min if duration_max is None else random.uniform(duration_min, duration_max)
     if duration < 0:
@@ -127,7 +137,7 @@ def wait(duration_min: float, duration_max: float | None = None) -> None:
         iter_time = time.monotonic()
         end_time = iter_time + duration
         while iter_time < end_time:
-            scope.wait_til_canceled(timeout=0.1)
+            scope.wait_til_canceled(timeout=CHECK_INTERVAL)
             checkpoint()
             iter_time = time.monotonic()
     else:
@@ -138,7 +148,7 @@ def wait_forever() -> None:
     if len(scopes := _cancel_scopes.get()) > 0:
         scope = scopes[0]
         while True:
-            scope.wait_til_canceled(timeout=0.1)
+            scope.wait_til_canceled(timeout=CHECK_INTERVAL)
             checkpoint()
     else:
         while True:  # Does not make sense, should not really happen...
@@ -147,7 +157,7 @@ def wait_forever() -> None:
 
 class TaskCancelledError(Exception):
     def __init__(self) -> None:
-        super().__init__("Task execution was cancelled")
+        super().__init__("task execution was cancelled")
 
 
 class CancelScope:
@@ -170,14 +180,14 @@ class CancelScope:
             _cancel_scopes.reset(prev_scopes_token)
             scope._active = False
 
-    def __init__(self, source: Event | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__()
         self._active = False  # Whether the scope is entered or not
         self._cancelled = source or threading.Event()
         self._cancelled_caught = False
 
-    def wait_til_canceled(self, *, timeout: float | None = None) -> bool:
-        return self._cancelled.wait(timeout=timeout)
+    # def wait_til_canceled(self, *, timeout: float | None = None) -> bool:
+    #     return self._cancelled.wait(timeout=timeout)
 
     def cancel(self) -> None:
         if not self._cancelled.is_set():
@@ -192,8 +202,8 @@ class CancelScope:
         return self._cancelled_caught
 
 
-def cancel_scope() -> AbstractContextManager[CancelScope]:
-    return CancelScope.activate(CancelScope())
+# def cancel_scope() -> AbstractContextManager[CancelScope]:
+#     return CancelScope.activate(CancelScope())
 
 
 @contextmanager
@@ -204,12 +214,13 @@ def ensure_tasks_completion(tg_scope: CancelScope, tg_tasks: Iterable[Future[Any
             if thread_exc := f.exception():
                 yield thread_exc
 
+    def exc_group(*exceptions: BaseException) -> BaseExceptionGroup:
+        return BaseExceptionGroup("Unhandled exceptions in a task group", exceptions)
+
     try:
         yield
     except TaskCancelledError:
-        _, errors = BaseExceptionGroup("Unhandled exceptions in a task group", list(wait_tasks())).split(
-            TaskCancelledError
-        )
+        _, errors = exc_group(*wait_tasks()).split(TaskCancelledError)
         if errors:
             raise errors from None
         else:
@@ -222,9 +233,7 @@ def ensure_tasks_completion(tg_scope: CancelScope, tg_tasks: Iterable[Future[Any
         assert errors
         raise errors from None
     else:
-        cancellations, errors = BaseExceptionGroup("Unhandled exceptions in a task group", list(wait_tasks())).split(
-            TaskCancelledError
-        )
+        cancellations, errors = exc_group(*wait_tasks()).split(TaskCancelledError)
         if errors:
             raise errors from None
         if cancellations:

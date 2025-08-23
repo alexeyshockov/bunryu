@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from functools import cached_property
 from pathlib import Path
 from typing import Any, cast
 
@@ -51,11 +52,20 @@ RETRY_STOP_AFTER = 3 * PROGRESS_SPAN_LENGTH  # Seconds
 RETRY_WAIT_INIT = 3  # Seconds, initial wait time for retrying a throttling error
 RETRY_WAIT_MAX = PROGRESS_SPAN_LENGTH / 2  # Seconds, max wait time for retrying a throttling error
 
+# TODO Use TransientRetryableChecker & ThrottledRetryableChecker
 THROTTLING_ERRORS = [
     "ProvisionedThroughputExceededException",
     "ThrottlingException",
     "RequestLimitExceeded",
     "InternalServerError",
+]
+
+# TODO Simply skip (log) these errors, do not fail the whole stream (whole transfer)
+# TODO Configurable...
+# https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.Errors.html
+# https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+LOGIC_ERRORS = [
+    "ValidationException",
 ]
 
 AWS_CONNECTION_PARAMS = Config(
@@ -278,10 +288,14 @@ def start(
     return Execution.start(run, config, handler_factory or DefaultHandlerFactory(config.destination))
 
 
+# An instance is created in each worker process, separately
 class DefaultHandlerFactory:
     def __init__(self, dest_config: dynamo_config.Destination):
-        self.config = dest_config
-        self.client_factory = DynamoClientFactory()
+        self._config = dest_config
+
+    @cached_property
+    def _client_factory(self) -> DynamoClientFactory:
+        return DynamoClientFactory()
 
     def __call__(self, progress: StreamProgressReporter) -> HandlerManager[BqRow]:
         @flow.handler_manager
@@ -290,13 +304,13 @@ class DefaultHandlerFactory:
             def _write(payload: Collection[Row] | Row) -> None:
                 items = cast(Collection[Row], [payload] if isinstance(payload, Mapping) else payload)
                 requests = [{"PutRequest": {"Item": item}} for item in items]
-                dynamo_client.write_batch(self.config.table_arn, requests)
+                dynamo_client.write_batch(self._config.table_arn, requests)
 
-            with self.client_factory(progress) as dynamo_client:
+            with self._client_factory(progress) as dynamo_client:
                 yield _write
 
         # TODO Handle errors (wrapper)
-        return flow.map(to_dynamo) >> flow.buffer(self.config.put_max_batch_size) >> write_rows()
+        return flow.map(to_dynamo) >> flow.buffer(self._config.put_max_batch_size) >> write_rows()
 
 
 @click.command()
@@ -311,7 +325,8 @@ def cli(interactive: bool, inputs: Collection[str], transfer_config_path: Path |
     logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
 
     transfer_config = dynamo_config.read_transfer_config(transfer_config_path, inputs)
-    handler_factory = DefaultHandlerFactory(transfer_config.destination)
+    # handler_factory = DefaultHandlerFactory(transfer_config.destination)
+    # FIXME Just load the type... Or simply pass it as a string? No, load it here, to avoid import issues in workers
 
     progress_monitor = RichProgressMonitor() if interactive else LoggingProgressMonitor(logger)
     progress_monitor.observe(start(transfer_config, handler_factory))

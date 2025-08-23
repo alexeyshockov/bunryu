@@ -4,12 +4,51 @@ import dataclasses as dc
 import multiprocessing as mp
 import multiprocessing.synchronize as mp_types
 import time
+from contextlib import contextmanager
 from multiprocessing import connection
 from multiprocessing.connection import Connection as SharedConnection
 from multiprocessing.sharedctypes import Synchronized as SharedValue
 
-from . import _base
-from ._base import CHECK_INTERVAL, BrokenResourceError, ClosedResourceError, EndOfChannel, checkpoint
+from . import _base, threadtools
+from ._base import CHECK_INTERVAL, BrokenResourceError, ClosedResourceError, EndOfChannel, checkpoint, wait_forever, \
+    CancelScope, is_cancelled
+
+
+@dc.dataclass(slots=True)
+class SharedCancelScope:  # Child processes should use this scope as the root scope
+    _lock: mp_types.RLock
+    _cancel_called: SharedValue[bool]
+    _condition: mp_types.Condition
+
+    def __init__(self):
+        ctx = mp.get_context()
+        self._lock = ctx.RLock()
+        # TODO Check bool typecode
+        self._cancel_called = ctx.Value("b", False, lock=self._lock)
+        self._condition = ctx.Condition(self._lock)
+
+    def cancel_called(self) -> bool:
+        return self._cancel_called.value
+
+
+@contextmanager
+def shared_cancel_scope():
+    def observe_parent_cancellation():
+        try:
+            with CancelScope.activate(observer_scope):
+                wait_forever()
+        finally:
+            if is_cancelled():
+                with shared_scope._lock:
+                    shared_scope._cancel_called.value = True
+                    shared_scope._condition.notify_all()
+
+    shared_scope = SharedCancelScope()
+    observer_scope = CancelScope()
+    with threadtools.task_group() as tg:
+        tg.start(observe_parent_cancellation)
+        yield shared_scope
+        observer_scope.cancel()
 
 
 @dc.dataclass(slots=True)

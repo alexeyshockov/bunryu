@@ -5,36 +5,199 @@ from bunryu.concurrent import _process as process_channels
 from bunryu.concurrent._base import ClosedResourceError, EndOfChannel
 
 
+# Module-level functions for multiprocessing (must be picklable)
+
+def sender_task_basic(send_channel):
+    send_channel.put(42)
+    for i in range(5):
+        send_channel.put(i)
+    send_channel.close()
+
+
+def receiver_task_basic(receive_channel, results_queue):
+    results = []
+    try:
+        # Get the first item
+        results.append(receive_channel.get())
+        # Get the next 5 items
+        for _ in range(5):
+            results.append(receive_channel.get())
+    except EndOfChannel:
+        pass
+    finally:
+        receive_channel.close()
+        results_queue.put(results)
+
+
+def send_messages_multiple(send_channel, sender_id):
+    for i in range(3):
+        send_channel.put(f"sender{sender_id}-msg{i}")
+        time.sleep(0.01)  # Small delay to mix messages
+    send_channel.close()
+
+
+def receive_all_multiple(receive_channel, results_queue):
+    results = []
+    try:
+        while True:
+            results.append(receive_channel.get())
+    except EndOfChannel:
+        pass
+    finally:
+        receive_channel.close()
+        results_queue.put(results)
+
+
+def send_messages_single(send_channel):
+    for i in range(30):
+        send_channel.put(i)
+        time.sleep(0.001)  # Small delay to allow receivers to compete
+    send_channel.close()
+
+
+def receive_messages_single(receive_channel, receiver_id, results_queue):
+    results = []
+    try:
+        while True:
+            value = receive_channel.get()
+            results.append(value)
+    except EndOfChannel:
+        pass
+    finally:
+        receive_channel.close()
+        results_queue.put((receiver_id, results))
+
+
+def sender_task_end_of_channel(send_channel, sender_id):
+    send_channel.put(sender_id)
+    if sender_id == 2:
+        send_channel.put(3)  # sender2 sends an extra message
+    send_channel.close()
+
+
+def receiver_task_end_of_channel(receive_channel, results_queue):
+    results = []
+    end_of_channel_received = False
+    try:
+        while True:
+            item = receive_channel.get()
+            results.append(item)
+    except EndOfChannel:
+        end_of_channel_received = True
+    finally:
+        receive_channel.close()
+        results_queue.put((results, end_of_channel_received))
+
+
+def test_closed_sender_func(send_channel, results_queue):
+    send_channel.close()
+    try:
+        send_channel.put(42)
+        results_queue.put("no exception")
+    except ClosedResourceError:
+        results_queue.put("got ClosedResourceError")
+
+
+def test_closed_receiver_func(receive_channel, results_queue):
+    receive_channel.close()
+    try:
+        receive_channel.get()
+        results_queue.put("no exception")
+    except ClosedResourceError:
+        results_queue.put("got ClosedResourceError")
+
+
+def sender_task_buffering(send_channel):
+    # Send items before any receiver exists
+    send_channel.put(42)
+    send_channel.put(43)
+    send_channel.close()
+
+
+def receiver_task_buffering(receive_channel, results_queue):
+    received = []
+    try:
+        while True:
+            item = receive_channel.get()
+            received.append(item)
+    except EndOfChannel:
+        pass
+    finally:
+        receive_channel.close()
+        results_queue.put(received)
+
+
+def delayed_sender_blocking(send_channel, delay_queue):
+    # Wait for signal to start
+    delay_queue.get()
+    send_channel.put("delayed message")
+    send_channel.close()
+
+
+def receiver_task_blocking(receive_channel, results_queue, ready_queue):
+    # Signal that receiver is ready
+    ready_queue.put("ready")
+    
+    received = []
+    try:
+        # This should block until sender sends
+        item = receive_channel.get()
+        received.append(item)
+    except EndOfChannel:
+        pass
+    finally:
+        receive_channel.close()
+        results_queue.put(received)
+
+
+def sender_work_stress(send_channel, sender_id, messages_per_sender):
+    for i in range(messages_per_sender):
+        send_channel.put(sender_id * 1000 + i)
+    send_channel.close()
+
+
+def receiver_work_stress(receive_channel, results_queue):
+    received = []
+    try:
+        while True:
+            item = receive_channel.get()
+            received.append(item)
+    except EndOfChannel:
+        pass
+    finally:
+        receive_channel.close()
+        results_queue.put(received)
+
+
+def single_exchange_cleanup(send_channel, receive_channel, results_queue):
+    send_channel.put(42)
+    result = receive_channel.get()
+    send_channel.close()
+    receive_channel.close()
+    results_queue.put(result)
+
+
+def check_end_of_channel_cleanup(receive_channel, results_queue):
+    with receive_channel:
+        try:
+            receive_channel.get()
+            results_queue.put("no exception")
+        except EndOfChannel:
+            results_queue.put("got EndOfChannel")
+
+
+# Test functions
+
 def test_basic_send_receive():
     """Test basic send and receive operations."""
     channel = process_channels.Channel[int]()
-    
-    def sender_task(send_channel):
-        send_channel.put(42)
-        for i in range(5):
-            send_channel.put(i)
-        send_channel.close()
-    
-    def receiver_task(receive_channel, results_queue):
-        results = []
-        try:
-            # Get the first item
-            results.append(receive_channel.get())
-            # Get the next 5 items
-            for _ in range(5):
-                results.append(receive_channel.get())
-        except EndOfChannel:
-            pass
-        finally:
-            receive_channel.close()
-            results_queue.put(results)
     
     send_channel = channel.open_sender()
     receive_channel = channel.open_receiver()
     results_queue = mp.SimpleQueue()
     
-    sender = mp.Process(target=sender_task, args=(send_channel,))
-    receiver = mp.Process(target=receiver_task, args=(receive_channel, results_queue))
+    sender = mp.Process(target=sender_task_basic, args=(send_channel,))
+    receiver = mp.Process(target=receiver_task_basic, args=(receive_channel, results_queue))
     
     sender.start()
     receiver.start()
@@ -50,23 +213,6 @@ def test_multiple_senders_single_receiver():
     """Test multiple senders with a single receiver."""
     channel = process_channels.Channel[str]()
     
-    def send_messages(send_channel, sender_id):
-        for i in range(3):
-            send_channel.put(f"sender{sender_id}-msg{i}")
-            time.sleep(0.01)  # Small delay to mix messages
-        send_channel.close()
-    
-    def receive_all(receive_channel, results_queue):
-        results = []
-        try:
-            while True:
-                results.append(receive_channel.get())
-        except EndOfChannel:
-            pass
-        finally:
-            receive_channel.close()
-            results_queue.put(results)
-    
     # Create channels
     send_channels = [channel.open_sender() for _ in range(3)]
     receive_channel = channel.open_receiver()
@@ -75,12 +221,12 @@ def test_multiple_senders_single_receiver():
     # Start sender processes
     senders = []
     for i, send_channel in enumerate(send_channels):
-        p = mp.Process(target=send_messages, args=(send_channel, i))
+        p = mp.Process(target=send_messages_multiple, args=(send_channel, i))
         p.start()
         senders.append(p)
     
     # Start receiver process
-    receiver = mp.Process(target=receive_all, args=(receive_channel, results_queue))
+    receiver = mp.Process(target=receive_all_multiple, args=(receive_channel, results_queue))
     receiver.start()
     
     # Wait for all processes
@@ -102,37 +248,19 @@ def test_single_sender_multiple_receivers():
     """Test single sender with multiple receivers."""
     channel = process_channels.Channel[int]()
     
-    def send_messages(send_channel):
-        for i in range(30):
-            send_channel.put(i)
-            time.sleep(0.001)  # Small delay to allow receivers to compete
-        send_channel.close()
-    
-    def receive_messages(receive_channel, receiver_id, results_queue):
-        results = []
-        try:
-            while True:
-                value = receive_channel.get()
-                results.append(value)
-        except EndOfChannel:
-            pass
-        finally:
-            receive_channel.close()
-            results_queue.put((receiver_id, results))
-    
     # Create channels
     send_channel = channel.open_sender()
     receive_channels = [channel.open_receiver() for _ in range(3)]
     results_queue = mp.SimpleQueue()
     
     # Start sender process
-    sender = mp.Process(target=send_messages, args=(send_channel,))
+    sender = mp.Process(target=send_messages_single, args=(send_channel,))
     sender.start()
     
     # Start receiver processes
     receivers = []
     for i, receive_channel in enumerate(receive_channels):
-        p = mp.Process(target=receive_messages, args=(receive_channel, i, results_queue))
+        p = mp.Process(target=receive_messages_single, args=(receive_channel, i, results_queue))
         p.start()
         receivers.append(p)
     
@@ -162,25 +290,6 @@ def test_end_of_channel():
     """Test that receivers get EndOfChannel when all senders close."""
     channel = process_channels.Channel[int]()
     
-    def sender_task(send_channel, sender_id):
-        send_channel.put(sender_id)
-        if sender_id == 2:
-            send_channel.put(3)  # sender2 sends an extra message
-        send_channel.close()
-    
-    def receiver_task(receive_channel, results_queue):
-        results = []
-        end_of_channel_received = False
-        try:
-            while True:
-                item = receive_channel.get()
-                results.append(item)
-        except EndOfChannel:
-            end_of_channel_received = True
-        finally:
-            receive_channel.close()
-            results_queue.put((results, end_of_channel_received))
-    
     # Create channels
     send_channels = [channel.open_sender() for _ in range(2)]
     receive_channel = channel.open_receiver()
@@ -189,12 +298,12 @@ def test_end_of_channel():
     # Start sender processes
     senders = []
     for i, send_channel in enumerate(send_channels):
-        p = mp.Process(target=sender_task, args=(send_channel, i + 1))
+        p = mp.Process(target=sender_task_end_of_channel, args=(send_channel, i + 1))
         p.start()
         senders.append(p)
     
     # Start receiver process
-    receiver = mp.Process(target=receiver_task, args=(receive_channel, results_queue))
+    receiver = mp.Process(target=receiver_task_end_of_channel, args=(receive_channel, results_queue))
     receiver.start()
     
     # Wait for all processes
@@ -214,26 +323,10 @@ def test_closed_channel_errors():
     """Test operations on closed channels raise errors."""
     channel = process_channels.Channel[int]()
     
-    def test_closed_sender(send_channel, results_queue):
-        send_channel.close()
-        try:
-            send_channel.put(42)
-            results_queue.put("no exception")
-        except ClosedResourceError:
-            results_queue.put("got ClosedResourceError")
-    
-    def test_closed_receiver(receive_channel, results_queue):
-        receive_channel.close()
-        try:
-            receive_channel.get()
-            results_queue.put("no exception")
-        except ClosedResourceError:
-            results_queue.put("got ClosedResourceError")
-    
     # Test closed sender
     send_channel = channel.open_sender()
     results_queue = mp.SimpleQueue()
-    p = mp.Process(target=test_closed_sender, args=(send_channel, results_queue))
+    p = mp.Process(target=test_closed_sender_func, args=(send_channel, results_queue))
     p.start()
     p.join()
     assert results_queue.get() == "got ClosedResourceError"
@@ -241,7 +334,7 @@ def test_closed_channel_errors():
     # Test closed receiver
     receive_channel = channel.open_receiver()
     results_queue = mp.SimpleQueue()
-    p = mp.Process(target=test_closed_receiver, args=(receive_channel, results_queue))
+    p = mp.Process(target=test_closed_receiver_func, args=(receive_channel, results_queue))
     p.start()
     p.join()
     assert results_queue.get() == "got ClosedResourceError"
@@ -251,34 +344,16 @@ def test_no_receivers_buffering():
     """Test that sending without receivers buffers items."""
     channel = process_channels.Channel[int]()
     
-    def sender_task(send_channel):
-        # Send items before any receiver exists
-        send_channel.put(42)
-        send_channel.put(43)
-        send_channel.close()
-    
-    def receiver_task(receive_channel, results_queue):
-        received = []
-        try:
-            while True:
-                item = receive_channel.get()
-                received.append(item)
-        except EndOfChannel:
-            pass
-        finally:
-            receive_channel.close()
-            results_queue.put(received)
-    
     # Open sender and send items
     send_channel = channel.open_sender()
-    sender = mp.Process(target=sender_task, args=(send_channel,))
+    sender = mp.Process(target=sender_task_buffering, args=(send_channel,))
     sender.start()
     sender.join()
     
     # Now open receiver and verify it gets buffered items
     receive_channel = channel.open_receiver()
     results_queue = mp.SimpleQueue()
-    receiver = mp.Process(target=receiver_task, args=(receive_channel, results_queue))
+    receiver = mp.Process(target=receiver_task_buffering, args=(receive_channel, results_queue))
     receiver.start()
     receiver.join()
     
@@ -290,27 +365,6 @@ def test_blocking_receive():
     """Test that receive blocks until item is available."""
     channel = process_channels.Channel[str]()
     
-    def delayed_sender(send_channel, delay_queue):
-        # Wait for signal to start
-        delay_queue.get()
-        send_channel.put("delayed message")
-        send_channel.close()
-    
-    def receiver_task(receive_channel, results_queue, ready_queue):
-        # Signal that receiver is ready
-        ready_queue.put("ready")
-        
-        received = []
-        try:
-            # This should block until sender sends
-            item = receive_channel.get()
-            received.append(item)
-        except EndOfChannel:
-            pass
-        finally:
-            receive_channel.close()
-            results_queue.put(received)
-    
     # Create channels and queues
     send_channel = channel.open_sender()
     receive_channel = channel.open_receiver()
@@ -319,14 +373,14 @@ def test_blocking_receive():
     delay_queue = mp.SimpleQueue()
     
     # Start receiver first (will block)
-    receiver = mp.Process(target=receiver_task, args=(receive_channel, results_queue, ready_queue))
+    receiver = mp.Process(target=receiver_task_blocking, args=(receive_channel, results_queue, ready_queue))
     receiver.start()
     
     # Wait for receiver to be ready
     ready_queue.get()
     
     # Start sender after receiver is blocking
-    sender = mp.Process(target=delayed_sender, args=(send_channel, delay_queue))
+    sender = mp.Process(target=delayed_sender_blocking, args=(send_channel, delay_queue))
     sender.start()
     
     # Signal sender to proceed after a small delay
@@ -349,23 +403,6 @@ def test_concurrent_stress():
     num_receivers = 3
     messages_per_sender = 50  # Reduced from thread test due to process overhead
     
-    def sender_work(send_channel, sender_id):
-        for i in range(messages_per_sender):
-            send_channel.put(sender_id * 1000 + i)
-        send_channel.close()
-    
-    def receiver_work(receive_channel, results_queue):
-        received = []
-        try:
-            while True:
-                item = receive_channel.get()
-                received.append(item)
-        except EndOfChannel:
-            pass
-        finally:
-            receive_channel.close()
-            results_queue.put(received)
-    
     # Create channels
     send_channels = [channel.open_sender() for _ in range(num_senders)]
     receive_channels = [channel.open_receiver() for _ in range(num_receivers)]
@@ -378,13 +415,13 @@ def test_concurrent_stress():
     
     # Start senders
     for i, send_channel in enumerate(send_channels):
-        p = mp.Process(target=sender_work, args=(send_channel, i))
+        p = mp.Process(target=sender_work_stress, args=(send_channel, i, messages_per_sender))
         p.start()
         processes.append(p)
     
     # Start receivers
     for receive_channel in receive_channels:
-        p = mp.Process(target=receiver_work, args=(receive_channel, results_queue))
+        p = mp.Process(target=receiver_work_stress, args=(receive_channel, results_queue))
         p.start()
         processes.append(p)
     
@@ -414,20 +451,13 @@ def test_channel_cleanup():
     """Test that channels clean up properly when references are dropped."""
     channel = process_channels.Channel[int]()
     
-    def single_exchange(send_channel, receive_channel, results_queue):
-        send_channel.put(42)
-        result = receive_channel.get()
-        send_channel.close()
-        receive_channel.close()
-        results_queue.put(result)
-    
     # Run multiple iterations
     for _ in range(5):
         send_channel = channel.open_sender()
         receive_channel = channel.open_receiver()
         results_queue = mp.SimpleQueue()
         
-        p = mp.Process(target=single_exchange, args=(send_channel, receive_channel, results_queue))
+        p = mp.Process(target=single_exchange_cleanup, args=(send_channel, receive_channel, results_queue))
         p.start()
         p.join()
         
@@ -442,16 +472,8 @@ def test_channel_cleanup():
     send_channel.close()
     
     # Should get EndOfChannel since no senders are open
-    def check_end_of_channel(receive_channel, results_queue):
-        with receive_channel:
-            try:
-                receive_channel.get()
-                results_queue.put("no exception")
-            except EndOfChannel:
-                results_queue.put("got EndOfChannel")
-    
     results_queue = mp.SimpleQueue()
-    p = mp.Process(target=check_end_of_channel, args=(receive_channel, results_queue))
+    p = mp.Process(target=check_end_of_channel_cleanup, args=(receive_channel, results_queue))
     p.start()
     p.join()
     

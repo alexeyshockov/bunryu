@@ -114,9 +114,9 @@ class TaskGroup:  # Like Trio nursery or AnyIO task group
 
 
 @contextmanager
-def task_group() -> Iterator[TaskGroup]:
+def task_group(scope: CancelScope | None = None) -> Iterator[TaskGroup]:
     threads: list[Future[None]] = []
-    with cancel_scope() as scope:
-        tg = TaskGroup(scope, threads)  # max_size (via semaphore)?
-        with ensure_tasks_completion(scope, threads):
+    with CancelScope.activate(scope or CancelScope()) as tg_scope:
+        tg = TaskGroup(tg_scope, threads)  # max_size (via semaphore)?
+        with ensure_tasks_completion(tg_scope, threads):
             yield tg

@@ -45,6 +45,11 @@ dev = [
     "icecream",
     "boto3-stubs-lite[dynamodb]",
 ]
+app = [ # Standalone app, TUI
+    "python-dotenv ~=1.0",
+    "structlog ~=25.0",
+    "structlog-extras @ https://github.com/alexeyshockov/structlog-extras/archive/main.zip",
+]
 tests = [
     "pytest ~=8.1",
     "pytest-xdist",

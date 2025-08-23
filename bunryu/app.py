@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, contextmanager
+from functools import cached_property
 from typing import Any, Literal, cast
 
 from google.cloud import bigquery as bq
@@ -19,6 +20,7 @@ from google.cloud.bigquery_storage_v1 import BigQueryReadClient
 from google.cloud.bigquery_storage_v1 import types as bq_storage
 
 from . import config
+from .concurrent._base import SendChannel
 from .flow import HandlerManager
 from .utils import EventView, QueueReader, QueueWriter
 
@@ -419,8 +421,13 @@ class ProcessingCompleted(StreamProgressEvent):
 
 @dc.dataclass(slots=True, unsafe_hash=True)
 class ProcessingFailed(StreamProgressEvent):
-    error_type: str  # Exception type, e.g. "TypeError"
+    error_type: str  # Error code or Exception type, e.g. "TypeError"
     error_message: str
+
+    @classmethod
+    def from_exception(cls, bq_stream: BqReadStream, error: Exception) -> ProcessingFailed:
+        # TODO https://docs.python.org/3/library/traceback.html#traceback.format_exception_only
+        return cls(bq_stream, type(error).__name__, str(error))
 
 
 @dc.dataclass(frozen=True, slots=True)
@@ -444,21 +451,23 @@ class StreamProgressReporter:
         self._progress_events.put(WriteFailed(self.bq_stream, num_rows, error_type, error_message))
 
 
+type HandlerFactory = Callable[[StreamProgressReporter], HandlerManager[BqRow]]
+
+
 class StreamProcessor:
     def __init__(
         self,
         bq_session: bq_storage.ReadSession,
         handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]],
-        progress_events: QueueWriter[StreamProgressEvent],
-        bq_storage_client_factory: Callable[[], AbstractContextManager[BigQueryReadClient]] | None = None,
-        exc_formatter: Callable[[Exception], tuple[str, str]] | None = None,
+        progress_events: SendChannel[StreamProgressEvent],
     ) -> None:
         self.bq_session = bq_session
         self.handler_factory = handler_factory
         self.progress_events = progress_events
-        self.bq_storage_client_factory = bq_storage_client_factory or BqReadClientFactory()
-        self.exc_formatter = exc_formatter or (lambda e: (type(e).__name__, str(e)))
-        """Format exception for reporting (so it can displayed in the UI/logs and sent over the wire)."""
+
+    @cached_property
+    def _bq_storage_client_factory(self) -> BqReadClientFactory:
+        return BqReadClientFactory()
 
     @contextmanager
     def _process(self, bq_stream: BqReadStream, /):
@@ -467,12 +476,11 @@ class StreamProcessor:
             yield
             self.progress_events.put(ProcessingCompleted(bq_stream))
         except Exception as e:
-            error_type, error_message = self.exc_formatter(e)
-            self.progress_events.put(ProcessingFailed(bq_stream, error_type, error_message))
+            self.progress_events.put(ProcessingFailed.from_exception(bq_stream, e))
             raise
 
     def __call__(self, bq_stream: BqReadStream, /) -> None:
-        with self._process(bq_stream), self.bq_storage_client_factory() as bq_storage_client:
+        with self._process(bq_stream), self._bq_storage_client_factory() as bq_storage_client:
             progress_reporter = StreamProgressReporter(bq_stream, self.progress_events, self.exc_formatter)
             with self.handler_factory(progress_reporter) as h:
                 rows_processed = 0

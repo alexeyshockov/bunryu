@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 import multiprocessing as mp
+import multiprocessing.synchronize as mp_types
 import os
 import queue
 import signal
@@ -10,8 +11,9 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from typing import Any
 
-from . import _process, threadtools
-from ._base import CHECK_INTERVAL, CancelScope, QueueReader, QueueWriter, TaskCancelledError, ensure_tasks_completion
+from . import _process, threadtools, _thread
+from ._base import CHECK_INTERVAL, CancelScope, TaskCancelledError, ensure_tasks_completion, \
+    ReceiveChannel, SendChannel, Channel
 
 __all__ = ["ThreadExecutor", "WorkerThreadExecutor"]
 
@@ -26,9 +28,8 @@ CPU_COUNT = os.cpu_count() or 1
 
 class ThreadExecutor[T]:
     @staticmethod
-    def create_queue() -> tuple[QueueWriter[Any], QueueReader[Any]]:
-        q = queue.SimpleQueue()
-        return q, q
+    def create_queue() -> Channel[Any]:
+        return _thread.Channel()
 
     @classmethod
     @contextmanager
@@ -51,54 +52,46 @@ class ThreadExecutor[T]:
 # Worker is a process that runs a ThreadExecutor to handle items from its input queue
 class WorkerThreadExecutor[T]:
     @staticmethod
-    def create_queue() -> tuple[QueueWriter[Any], QueueReader[Any]]:
-        q = mp.SimpleQueue()
-        return q, _process.SimpleQueueReader(q)
+    def create_queue() -> Channel[Any]:
+        return _process.Channel()
 
     @classmethod
     @contextmanager
     def create(cls, handler: Callable[[T], None], /, size: int = CPU_COUNT) -> Iterator[WorkerThreadExecutor[T]]:
         assert size > 0, "Worker pool size must be greater than 0"
 
-        mp.set_start_method("spawn")  # Find a better place?..
+        mp.set_start_method("spawn")  # TODO Find a better place?..
 
         def start_workers():
             for _ in range(size):
-                workload, workload_reader = cls.create_queue()
-                worker = Worker(workload_reader, results_q, handler)
+                workload = cls.create_queue()
+                worker = Worker(shared_cancellation_source, workload.open_receiver(), results.open_sender(), handler)
                 worker_process = mp.Process(target=worker.run, daemon=True)
-                worker_process.start()
-                worker_process.join()
-                yield RemoteWorker(workload, worker_process)
+                yield RemoteWorker(workload.open_sender(), worker_process)
 
-        def observe_results():
-            while not threadtools.is_cancelled() or any(wi.running() for wi in work_items.values()):
-                try:
-                    result: WorkItemCompleted = results_q_reader.get(timeout=CHECK_INTERVAL)
-                except queue.Empty:
-                    continue
-                task = work_items[result.id]
-                if isinstance(result, WorkItemCanceled):
-                    task.set_exception(TaskCancelledError())
-                elif isinstance(result, WorkItemFaulted):
-                    # TODO Better error formatting
-                    task.set_exception(ValueError(f"Work item {result.id} faulted: {result.error}"))
-                else:
-                    task.set_result(None)
-                    del work_items[result.id]  # Clean up completed work item
+        def observe_results(results_receiver: ReceiveChannel[WorkItemCompleted]) -> None:
+            # FIXME Shield, otherwise deadlock (futures never complete, executor never exits)
+            with results_receiver:
+                for result in results_receiver:
+                    task = work_items[result.id]
+                    if isinstance(result, WorkItemFaulted):
+                        task.set_exception(result.exception)
+                    else:
+                        task.set_result(None)
+                        del work_items[result.id]  # Clean up completed work item
 
-        results_q, results_q_reader = cls.create_queue()
-        scope = CancelScope()
+        shared_cancellation_source = mp.Event()
+        external_scope = CancelScope(shared_cancellation_source)
+        results = cls.create_queue()
         work_items: dict[int, Future[None]] = {}
-        executor = cls(scope, workers := RemoteWorkers(start_workers()), work_items)
+        executor = cls(external_scope, workers := RemoteWorkers(start_workers()), work_items)
 
-        with CancelScope.activate(scope):
-            with threadtools.task_group() as tg, ensure_tasks_completion(scope, work_items.values()):
-                tg.start(observe_cancellation)
-                tg.start(observe_results)
+        with threadtools.task_group() as tg:
+            with ensure_tasks_completion(external_scope, work_items.values()):
+                # FIXME Wrong context will be copied...
+                tg.start(observe_results, results.open_receiver())
                 yield executor
                 workers.complete()  # Only if there is no exception from yield
-                tg.scope.cancel()  # Stop all the observers
 
     def __init__(
         self, scope: CancelScope, workers: Sequence[RemoteWorker[T]], work_items: dict[int, Future[None]]
@@ -111,16 +104,17 @@ class WorkerThreadExecutor[T]:
         self._next_work_item_id = 1
 
     def _handle_task_completion(self, task: Future[None]) -> None:
-        if task.cancelled():
-            return
+        assert not task.cancelled()
         if task.exception():
             self._scope.cancel()
 
     def start(self, item: T, /) -> None:
         threadtools.checkpoint()
+        # TODO Probably we need to do all of it under a lock...
         self._workers[self._next_worker_index].input.put(WorkItem(self._next_work_item_id, item))
         task = self._work_items[self._next_work_item_id] = Future()
         task.set_running_or_notify_cancel()
+        task.add_done_callback(self._handle_task_completion)
         self._next_work_item_id += 1
         self._next_worker_index = (self._next_worker_index + 1) % len(self._workers)
 
@@ -131,36 +125,27 @@ class WorkerThreadExecutor[T]:
 
 @dc.dataclass(frozen=True, slots=True)
 class RemoteWorker[T]:
-    input: QueueWriter[WorkItem[T] | WorkCompleted]
+    input: SendChannel[WorkItem[T]]
     process: mp.Process
 
 
 class RemoteWorkers(tuple[RemoteWorker[Any], ...]):
     def complete(self) -> None:
-        threadtools.checkpoint()  # Ensure there is no cancellation (there is another thread delivering it)
+        threadtools.checkpoint()  # Ensure not cancelled
         for rw in self:
-            rw.input.put(WorkCompleted())
+            rw.input.close()
 
-    def observe_cancellation(self) -> None:
-        try:
-            threadtools.wait_forever()
-        finally:
-            if scope.cancel_called:
-                workers.cancel()
-
-    def cancel(self) -> None:
+    def start(self) -> None:
+        threadtools.checkpoint()  # Ensure not cancelled
         for rw in self:
-            rw.input.put(WorkCancelled())
+            rw.process.start()
 
-
-@dc.dataclass(frozen=True, slots=True)
-class WorkCompleted:  # Kinda like GeneratorExit
-    pass
-
-
-@dc.dataclass(frozen=True, slots=True)
-class WorkCancelled(WorkCompleted):
-    pass
+    # def observe_cancellation(self) -> None:
+    #     try:
+    #         threadtools.wait_forever()
+    #     finally:
+    #         if scope.cancel_called:
+    #             workers.cancel()
 
 
 @dc.dataclass(frozen=True, slots=True)
@@ -176,24 +161,26 @@ class WorkItemCompleted:
 
 
 @dc.dataclass(frozen=True, slots=True)
-class WorkItemCanceled[T](WorkItemCompleted):
+class WorkItemCanceled(WorkItemCompleted):
     pass
 
 
 @dc.dataclass(frozen=True, slots=True)
-class WorkItemFaulted[T](WorkItemCompleted):
-    error: str
+class WorkItemFaulted(WorkItemCompleted):
+    exception: BaseException
 
 
 class Worker[T]:
     def __init__(
         self,
-        input_q: QueueReader[WorkItem[T] | WorkCompleted],  # WorkCompleted, WorkCancelled
-        results_q: QueueWriter[WorkItemCompleted],  # WorkItemCompleted, WorkItemCanceled, WorkItemFaulted
+        scope_event: mp_types.Event,
+        work_items: ReceiveChannel[WorkItem[T]],
+        work_results: SendChannel[WorkItemCompleted],  # WorkItemCompleted, WorkItemCanceled, WorkItemFaulted
         handler: Callable[[T], None],
     ) -> None:
-        self._input = input_q
-        self._results = results_q
+        self._scope_event = scope_event
+        self._input = work_items
+        self._results = work_results
         self._handler = handler
 
     def run(self):
@@ -206,20 +193,18 @@ class Worker[T]:
         def process_item(wi: WorkItem[T]) -> None:
             try:
                 self._handler(wi.item)
-                self._results.put(WorkItemCompleted(wi.id, worker_pid))
+                work_results.put(WorkItemCompleted(wi.id, worker_pid))
             except TaskCancelledError:
-                self._results.put(WorkItemCanceled(wi.id, worker_pid))
-            except BaseException as e:
-                # TODO Format exception traceback...
-                self._results.put(WorkItemFaulted(wi.id, worker_pid, str(e)))
+                work_results.put(WorkItemCanceled(wi.id, worker_pid))
+                raise
+            except BaseException as exc:
+                # TODO Try to pickle and wrap if it fails
+                work_results.put(WorkItemFaulted(wi.id, worker_pid, exc))
                 raise
 
         worker_pid = os.getpid()
-        with threadtools.task_group() as tg:
-            while True:
-                work_item = self._input.get()
-                if isinstance(work_item, WorkCancelled):
-                    tg.scope.cancel()
-                if isinstance(work_item, WorkCompleted):
-                    break
+        with (self._results as work_results,
+              threadtools.task_group(CancelScope(self._scope_event)) as tg,
+              self._input as workload):
+            for work_item in workload:
                 tg.start(process_item, work_item)
