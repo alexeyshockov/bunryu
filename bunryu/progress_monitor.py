@@ -99,6 +99,18 @@ class RichProgressMonitor:
         self._console = console
 
     def observe(self, execution: Execution, /):
+        import signal
+
+        def handle_shutdown(signal_code, _):
+            execution.cancel()
+
+        signal.signal(signal.SIGINT, handle_shutdown)
+        signal.signal(signal.SIGTERM, handle_shutdown)
+
+        # First Ctrl-C — set shutdown flag
+        # Second Ctrl-C — cancel the execution scope and restore the original signal handler
+        # Third Ctrl-C — KeyboardInterrupt (default behavior)
+
         layout = ExecutionLayout(execution)
         with Live(layout, console=self._console):
             try:

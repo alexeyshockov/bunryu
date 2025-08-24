@@ -7,10 +7,8 @@ import os
 import statistics
 import sys
 import threading
-import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from functools import cached_property
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,15 +20,14 @@ from botocore.exceptions import ClientError
 from google.cloud import bigquery as bq
 from tenacity import Retrying, retry_if_exception, stop_after_delay, wait_exponential_jitter
 
-from . import dynamo_config, flow, threadtools
+from . import dynamo_config, flow, concurrent
 from .app import (
     PROGRESS_SPAN_LENGTH,
     WAIT_DEFAULT_DURATION,
     BqReadStream,
     BqRow,
     Execution,
-    StreamProcessor,
-    StreamProgressReporter,
+    BqStreamProgressReporter,
     TransferProgress,
     create_bq_client,
     prepare_bq_source_table,
@@ -69,6 +66,7 @@ LOGIC_ERRORS = [
 ]
 
 AWS_CONNECTION_PARAMS = Config(
+    # See https://boto3.amazonaws.com/v1/documentation/api/latest/guide/retries.html
     retries={  # type: ignore
         "max_attempts": 0,  # We will retry manually, with exponential backoff
         "mode": "standard",
@@ -107,7 +105,7 @@ class DynamoClientFactory:
             self._pid = os.getpid()
 
     @contextmanager
-    def __call__(self, progress: StreamProgressReporter):
+    def __call__(self, progress: BqStreamProgressReporter):
         if self._boto_client is None:
             self._create_boto_client()
         assert os.getpid() == self._pid, f"{self.__class__.__name__} is already initialized (in another process)"
@@ -116,7 +114,7 @@ class DynamoClientFactory:
 
 
 class DynamoClient:
-    def __init__(self, boto_client: CoreDynamoDBClient, progress: StreamProgressReporter):
+    def __init__(self, boto_client: CoreDynamoDBClient, progress: BqStreamProgressReporter):
         self.progress = progress
         self.retryer = self._create_retry_policy()
         # We can refresh the client later, like every time N minutes, to avoid ExpiredTokenException
@@ -135,7 +133,7 @@ class DynamoClient:
 
     def _wait_on_throttling(self, seconds):
         self.progress.report_paused()
-        time.sleep(seconds)
+        concurrent.wait(seconds)
         self.progress.report_resumed()
 
     def _write_batch(self, table_arn: str, items: list) -> list:
@@ -250,18 +248,18 @@ class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
                 active_streams >= self._config.streams_max_in_flight
                 or self.throttling_rate >= self._config.throttling_threshold
             ):
-                threadtools.wait(CHECK_INTERVAL)
+                concurrent.wait(CHECK_INTERVAL)
                 continue
             yield  # Start processing the next stream
             if active_streams < self._config.streams_start:
                 continue  # Start the initial number of streams immediately
-            threadtools.wait(self._config.streams_stabilisation_window)
+            concurrent.wait(self._config.streams_stabilisation_window)
 
 
 def run(
     execution: Execution,
     config: dynamo_config.DynamoTransfer,
-    handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]],
+    handler_factory: Callable[[BqStreamProgressReporter], HandlerManager[BqRow]],
 ) -> None:
     table_ref = prepare_bq_source_table(execution, config.source)
 
@@ -283,7 +281,7 @@ def run(
 
 def start(
     config: dynamo_config.DynamoTransfer,
-    handler_factory: Callable[[StreamProgressReporter], HandlerManager[BqRow]] | None = None,
+    handler_factory: Callable[[BqStreamProgressReporter], HandlerManager[BqRow]] | None = None,
 ) -> Execution:
     return Execution.start(run, config, handler_factory or DefaultHandlerFactory(config.destination))
 
@@ -292,22 +290,37 @@ def start(
 class DefaultHandlerFactory:
     def __init__(self, dest_config: dynamo_config.Destination):
         self._config = dest_config
+        self._client_lock = threading.Lock()
+        self._boto_client: CoreDynamoDBClient | None = None
 
-    @cached_property
-    def _client_factory(self) -> DynamoClientFactory:
-        return DynamoClientFactory()
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_client_lock"] = None
+        state["_boto_client"] = None
+        return state
 
-    def __call__(self, progress: StreamProgressReporter) -> HandlerManager[BqRow]:
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._client_lock = threading.Lock()
+        self._boto_client = None
+
+    def __call__(self, progress: BqStreamProgressReporter) -> HandlerManager[BqRow]:
+        with self._client_lock:  # To create it only once, for all the parallel streams in this process
+            if self._boto_client is None:
+                self._boto_client = create_boto_client()
+        assert self._boto_client
+
+        dynamo_client = DynamoClient(self._boto_client, progress)
+
         @flow.handler_manager
         def write_rows():
-            # FIXME WriteFailed & WriteSuccess events
+            # TODO WriteFailed & WriteSuccess events...
             def _write(payload: Collection[Row] | Row) -> None:
                 items = cast(Collection[Row], [payload] if isinstance(payload, Mapping) else payload)
                 requests = [{"PutRequest": {"Item": item}} for item in items]
                 dynamo_client.write_batch(self._config.table_arn, requests)
 
-            with self._client_factory(progress) as dynamo_client:
-                yield _write
+            yield _write
 
         # TODO Handle errors (wrapper)
         return flow.map(to_dynamo) >> flow.buffer(self._config.put_max_batch_size) >> write_rows()
@@ -325,11 +338,15 @@ def cli(interactive: bool, inputs: Collection[str], transfer_config_path: Path |
     logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
 
     transfer_config = dynamo_config.read_transfer_config(transfer_config_path, inputs)
-    # handler_factory = DefaultHandlerFactory(transfer_config.destination)
+
     # FIXME Just load the type... Or simply pass it as a string? No, load it here, to avoid import issues in workers
+    # handler_factory = handler_factory or DefaultHandlerFactory(transfer_config.destination)
+    handler_factory = DefaultHandlerFactory(transfer_config.destination)
 
     progress_monitor = RichProgressMonitor() if interactive else LoggingProgressMonitor(logger)
-    progress_monitor.observe(start(transfer_config, handler_factory))
+
+    with Execution.start(run, transfer_config, handler_factory) as execution:
+        progress_monitor.observe(execution)
 
 
 if __name__ == "__main__":

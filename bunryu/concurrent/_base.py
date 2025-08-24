@@ -7,17 +7,12 @@ import time
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future
 from concurrent.futures import wait as wait_futures
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager, AbstractContextManager
+from math import inf
 from typing import Any, Protocol, Self, overload
+import dataclasses as dc
 
 CHECK_INTERVAL = 0.1  # seconds, sleep time between cancellation checks
-
-
-def enable_multiprocessing() -> None:
-    import multiprocessing as mp
-
-    mp.set_start_method("spawn")
-    # TODO mp.Condition
 
 
 # Unbounded queue (FIFO) for sending and receiving items of type T
@@ -77,6 +72,12 @@ class EndOfChannel(Exception):
     pass
 
 
+class ConditionView(Protocol):
+    def acquire(self, blocking: bool = ..., timeout: float = ...) -> bool: ...
+    def release(self) -> None: ...
+    def wait(self, *, timeout: float | None = None) -> bool: ...
+
+
 class EventView(Protocol):
     def is_set(self) -> bool: ...
 
@@ -90,33 +91,26 @@ class Event(EventView, Protocol):
 
 
 class FutureView[T](Protocol):
-    @property
     def result(self, *, timeout: float | None = None) -> T: ...
 
-    @property
     def exception(self, *, timeout: float | None = None) -> BaseException | None: ...
 
     def done(self) -> bool: ...
 
-    # @property
-    # def scope(self) -> CancelScope: ...
 
-
-# FIFO queue of active cancel scopes
-_cancel_scopes: contextvars.ContextVar[tuple[CancelScope, ...]] = contextvars.ContextVar("_cancel_scopes", default=())
+# Stack (LIFO) of active cancel scopes
+_cancel_scopes: contextvars.ContextVar[CancelStack | None] = contextvars.ContextVar("_cancel_scopes", default=None)
 
 
 def is_cancelled() -> bool:
-    for cs in _cancel_scopes.get():
-        if cs.cancel_called:
-            return True
+    if cs := _cancel_scopes.get():
+        return cs.cancelled
     return False
 
 
 def checkpoint() -> None:
-    for cs in _cancel_scopes.get():
-        if cs.cancel_called:
-            raise TaskCancelledError()
+    if cs := _cancel_scopes.get():
+        cs.checkpoint()
 
 
 @overload
@@ -127,114 +121,170 @@ def wait(duration: float, /) -> None: ...
 def wait(duration_min: float, duration_max: float, /) -> None: ...
 
 
-# TODO Use threading.Condition
 def wait(duration_min: float, duration_max: float | None = None) -> None:
     duration = duration_min if duration_max is None else random.uniform(duration_min, duration_max)
-    if duration < 0:
-        checkpoint()
-    elif len(scopes := _cancel_scopes.get()) > 0:
-        scope = scopes[0]
-        iter_time = time.monotonic()
-        end_time = iter_time + duration
-        while iter_time < end_time:
-            scope.wait_til_canceled(timeout=CHECK_INTERVAL)
-            checkpoint()
-            iter_time = time.monotonic()
+    if cs := _cancel_scopes.get():
+        cs.wait(duration)
     else:
-        time.sleep(duration)  # No active cancel scope, just sleep
+        time.sleep(duration)
 
 
 def wait_forever() -> None:
-    if len(scopes := _cancel_scopes.get()) > 0:
-        scope = scopes[0]
-        while True:
-            scope.wait_til_canceled(timeout=CHECK_INTERVAL)
-            checkpoint()
+    if cs := _cancel_scopes.get():
+        cs.wait_til_canceled()
     else:
-        while True:  # Does not make sense, should not really happen...
+        while True:  # Sounds like a logical error if we end up here
             time.sleep(1)
 
 
-class TaskCancelledError(Exception):
-    def __init__(self) -> None:
+class TaskCancelled(Exception):
+    def __init__(self, scope: CancelScope) -> None:
         super().__init__("task execution was cancelled")
+        self.scope = scope
 
 
+@dc.dataclass(frozen=True, slots=True)
+class EnteredScope:
+    scope: CancelScope
+    entered_at: float = dc.field(init=False, default_factory=time.monotonic)
+
+
+@dc.dataclass(slots=True)
+class CancelStack:
+    _scopes: tuple[EnteredScope, ...]
+    _changed: threading.Condition = dc.field(repr=False)
+
+    def __init__(self, root_scope: CancelScope) -> None:
+        super().__init__()
+        self._scopes = (EnteredScope(root_scope),)
+        self._changed = threading.Condition()
+
+    def __add__(self, scope: CancelScope) -> CancelStack:
+        return dc.replace(self, _scopes=(EnteredScope(scope),) + self._scopes)
+
+    def notify_changed(self) -> None:
+        with self._changed:
+            self._changed.notify_all()
+
+    @property
+    def cancelled(self) -> bool:
+        try:
+            self.checkpoint()
+            return False
+        except TaskCancelled:
+            return True
+
+    def checkpoint(self) -> None:
+        now = time.monotonic()
+        for es in self._scopes:
+            if (es.entered_at + es.scope._relative_deadline) <= now:
+                es.scope.cancel()
+            if es.scope.cancel_called:
+                raise TaskCancelled(es.scope)
+            if es.scope._shield:
+                break
+
+    def wait(self, duration: float) -> None:
+        checkpoint()
+        if duration <= 0:
+            return
+        start_time = time.monotonic()
+        while duration > 0:
+            with self._changed:
+                if self._changed.wait(timeout=duration):
+                    checkpoint()
+            duration -= time.monotonic() - start_time
+
+    def wait_til_canceled(self) -> None:
+        checkpoint()
+        with self._changed:
+            self._changed.wait()
+            checkpoint()
+
+
+# See:
+#  - https://vorpus.org/blog/timeouts-and-cancellation-for-humans
+#  - https://trio.readthedocs.io/en/stable/reference-core.html#trio.CancelScope
 class CancelScope:
     @staticmethod
     @contextmanager
     def activate(scope: CancelScope) -> Iterator[CancelScope]:
-        if scope._active:
+        if scope._current_stack:
             raise RuntimeError("Cannot enter an already active cancel scope")
-        scope._active = True
-        parent_scopes = _cancel_scopes.get()
-        prev_scopes_token = _cancel_scopes.set((scope,) + parent_scopes)
+        if scopes := _cancel_scopes.get():
+            current_stack = scopes + scope
+        else:
+            current_stack = CancelStack(scope)
+        scope._current_stack = current_stack
+        prev_scopes_state = _cancel_scopes.set(current_stack)
         try:
             yield scope
-        except TaskCancelledError:
-            parent_cancel_called = any(ps.cancel_called for ps in parent_scopes)
-            scope._cancelled_caught = scope.cancel_called and not parent_cancel_called
+        except TaskCancelled as exc:
+            scope._cancelled_caught = exc.scope is scope
             if not scope._cancelled_caught:
                 raise
         finally:
-            _cancel_scopes.reset(prev_scopes_token)
-            scope._active = False
+            _cancel_scopes.reset(prev_scopes_state)
+            scope._current_stack = None
 
-    def __init__(self) -> None:
+    def __init__(self, *, relative_deadline: float = inf, shield: bool = False) -> None:
         super().__init__()
-        self._active = False  # Whether the scope is entered or not
-        self._cancelled = source or threading.Event()
-        self._cancelled_caught = False
+        self._relative_deadline = relative_deadline
+        self._shield = shield
+        self._cancel_called: bool = False
+        self._cancelled_caught: bool = False
 
-    # def wait_til_canceled(self, *, timeout: float | None = None) -> bool:
-    #     return self._cancelled.wait(timeout=timeout)
+        self._current_stack: CancelStack | None = None  # Scope is active if not None
 
     def cancel(self) -> None:
-        if not self._cancelled.is_set():
-            self._cancelled.set()
+        self._cancel_called = True
+        if self._current_stack:
+            self._current_stack.notify_changed()
 
     @property
     def cancel_called(self) -> bool:
-        return self._cancelled.is_set()
+        """Whether cancel() was called or deadline elapsed."""
+        return self._cancel_called
 
     @property
     def cancelled_caught(self) -> bool:
         return self._cancelled_caught
 
 
-# def cancel_scope() -> AbstractContextManager[CancelScope]:
-#     return CancelScope.activate(CancelScope())
+def move_on_after(seconds: float, /, shield: bool = False) -> AbstractContextManager[CancelScope]:
+    scope = CancelScope(relative_deadline=seconds, shield=shield)
+    return CancelScope.activate(scope)
 
 
 @contextmanager
 def ensure_tasks_completion(tg_scope: CancelScope, tg_tasks: Iterable[Future[Any]]) -> Iterator[None]:
     def wait_tasks() -> Iterable[BaseException]:
         wait_futures(tg_tasks)
-        for f in tg_tasks:
+        for f in tg_tasks:  # Should only contain failed tasks at this point
             if thread_exc := f.exception():
                 yield thread_exc
 
-    def exc_group(*exceptions: BaseException) -> BaseExceptionGroup:
-        return BaseExceptionGroup("Unhandled exceptions in a task group", exceptions)
+    def exc_groups(*exceptions: BaseException) -> tuple[BaseExceptionGroup | None, BaseExceptionGroup | None]:
+        if not exceptions:
+            return None, None
+        return BaseExceptionGroup("unhandled exceptions in a task group", exceptions).split(TaskCancelled)
 
     try:
         yield
-    except TaskCancelledError:
-        _, errors = exc_group(*wait_tasks()).split(TaskCancelledError)
+    except TaskCancelled:
+        _, errors = exc_groups(*wait_tasks())
         if errors:
             raise errors from None
         else:
             raise
     except BaseException as exc:
         tg_scope.cancel()
-        _, errors = BaseExceptionGroup("Unhandled exceptions in a task group", [exc, *wait_tasks()]).split(
-            TaskCancelledError
-        )
+        _, errors = exc_groups(exc, *wait_tasks())
         assert errors
         raise errors from None
     else:
-        cancellations, errors = exc_group(*wait_tasks()).split(TaskCancelledError)
+        cancellations, errors = exc_groups(*wait_tasks())
         if errors:
             raise errors from None
         if cancellations:
-            raise TaskCancelledError()
+            raise cancellations.exceptions[0]  # Or just call checkpoint() and expect it to raise?..

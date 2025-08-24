@@ -1,112 +1,110 @@
 from __future__ import annotations
 
 import contextvars
+import dataclasses as dc
 import functools
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from typing import Any, cast, Self
 
-from . import cancel_scope
-from ._base import CancelScope, FutureView, checkpoint, ensure_tasks_completion, is_cancelled, wait, wait_forever
+from . import _base
+from ._base import CHECK_INTERVAL, ensure_tasks_completion
+from ._base import CancelScope, FutureView
+from ._base import ClosedResourceError, EndOfChannel
+from ._base import checkpoint
 
 __all__ = [
-    # "TaskCancelledError",
-    "checkpoint",
-    "is_cancelled",
-    "wait",
-    "wait_forever",
+    "CREATE_NEW_SCOPE",
+    "COPY_CURRENT_CONTEXT",
+    "channel",
+    "default_thread_pool",
     "to_thread",
-    "TaskGroup",
     "task_group",
 ]
 
+# Sentinel objects
+CREATE_NEW_SCOPE = object()
+COPY_CURRENT_CONTEXT = object()
 
-class _TaskExecution(FutureView):
-    def __init__(self, scope: CancelScope) -> None:
-        self.source: Future[object] = Future()
-        self._scope = scope
-
-    def wait(self, *, timeout: float | None = None) -> None:
-        self.source.result(timeout)
-
-    @property
-    def is_completed(self) -> bool:
-        return self.source.done()
-
-    @property
-    def scope(self) -> CancelScope:
-        return self._scope
+default_thread_pool = ThreadPoolExecutor()
 
 
-def _to_thread[**P](target: Callable[P, object]) -> Callable[P, Future[None]]:
-    @functools.wraps(target)
-    def start_target(*args: P.args, **kwargs: P.kwargs) -> Future[None]:
-        target_execution = Future()
-        exec_context = contextvars.copy_context()
-        threading.Thread(  # Thread pool option, later
-            target=exec_context.run, args=(run_target, target_execution) + args, kwargs=kwargs, daemon=True
-        ).start()
-        return target_execution
-
-    def run_target(target_execution: Future[None], *args: P.args, **kwargs: P.kwargs) -> None:
-        if not target_execution.set_running_or_notify_cancel():
-            return
+def _run_in_thread[**P, R](fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+    def run_target() -> None:
         try:
-            checkpoint()
-            target(*args, **kwargs)
-        except BaseException as e:  # noqa: BLE001
-            target_execution.set_exception(e)
+            result = fn(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001
+            future.set_exception(exc)
         else:
-            target_execution.set_result(None)
+            future.set_result(result)
 
-    return start_target
+    future: Future[R] = Future()
+    thread = threading.Thread(target=run_target, daemon=True)
+    thread.start()
+    return future
 
 
 # Decorator to run a function in a separate thread
-def to_thread[**P](target: Callable[P, object]) -> Callable[P, FutureView]:
-    @functools.wraps(target)
-    def start_target(*args: P.args, **kwargs: P.kwargs) -> _TaskExecution:
-        target_execution = _TaskExecution(CancelScope())
-        exec_context = contextvars.copy_context()
-        threading.Thread(  # Thread pool option, later
-            target=exec_context.run, args=(run_target, target_execution) + args, kwargs=kwargs, daemon=True
-        ).start()
-        return target_execution
+def to_thread[**P, R](
+    *,
+    scope: CancelScope | None | object = CREATE_NEW_SCOPE,
+    pool: ThreadPoolExecutor | None = default_thread_pool,
+) -> Callable[[Callable[P, R]], Callable[P, tuple[FutureView[R], CancelScope | None]]]:
+    return _to_thread(scope=scope, pool=pool)
 
-    def run_target(target_execution: _TaskExecution, *args: P.args, **kwargs: P.kwargs) -> None:
-        if not target_execution.source.set_running_or_notify_cancel():
-            return
-        try:
-            with CancelScope.activate(target_execution.scope):
+
+def _to_thread[**P, R](
+    *,
+    scope: CancelScope | None | object = CREATE_NEW_SCOPE,
+    pool: ThreadPoolExecutor | None = default_thread_pool,
+    context: contextvars.Context | None | object = COPY_CURRENT_CONTEXT,
+) -> Callable[[Callable[P, R]], Callable[P, tuple[Future[R], CancelScope | None]]]:
+    def decorator(target: Callable[P, R]) -> Callable[P, tuple[Future[R], CancelScope | None]]:
+        @functools.wraps(target)
+        def start_target(*args: P.args, **kwargs: P.kwargs) -> tuple[Future[R], CancelScope | None]:
+            exec_context: Any = contextvars.copy_context() if context is COPY_CURRENT_CONTEXT else context
+            task_scope: Any = CancelScope() if scope is CREATE_NEW_SCOPE else scope
+            submit_for_exec = pool.submit if pool else _run_in_thread
+
+            if exec_context:
+                task = submit_for_exec(exec_context.run, run_target, task_scope, *args, **kwargs)
+            else:
+                task = submit_for_exec(run_target, task_scope, *args, **kwargs)
+            return task, task_scope
+
+        def run_target(task_scope: CancelScope | None, *args: P.args, **kwargs: P.kwargs) -> R:
+            with (CancelScope.activate(task_scope) if task_scope else nullcontext()):
                 checkpoint()
-                target(*args, **kwargs)
-        except BaseException as e:  # noqa: BLE001
-            target_execution.source.set_exception(e)
-        else:
-            target_execution.source.set_result(None)
+                return target(*args, **kwargs)
 
-    return start_target
+        return start_target
+
+    return decorator
 
 
 class TaskGroup:  # Like Trio nursery or AnyIO task group
-    def __init__(self, scope: CancelScope, threads: list[Future[None]]) -> None:
+    def __init__(self, scope: CancelScope, tasks: list[Future[Any]], thread_pool: ThreadPoolExecutor | None) -> None:
         self._scope = scope
-        self._threads = threads
+        self._tasks = tasks
+        self._thread_pool = thread_pool
+        self._context = contextvars.copy_context()
 
-    def _handle_task_completion(self, task: Future[None]) -> None:
+    def _handle_task_completion(self, task: Future[Any]) -> None:
         if task.cancelled():
             return
         if task.exception():
             self._scope.cancel()
         else:
-            self._threads.remove(task)  # Cleanup completed successfully
+            self._tasks.remove(task)  # Cleanup completed successfully
 
-    def start[**P](self, target: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None:
-        checkpoint()
-        task = _to_thread(target)(*args, **kwargs)
+    def start_soon[**P](self, target: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None:
+        # checkpoint()  # No checkpoint here, intentionally
+        task, _ = _to_thread(scope=None, pool=self._thread_pool, context=self._context)(target)(*args, **kwargs)
         task.add_done_callback(self._handle_task_completion)
-        self._threads.append(task)
+        self._tasks.append(task)
 
     @property
     def scope(self) -> CancelScope:
@@ -114,9 +112,98 @@ class TaskGroup:  # Like Trio nursery or AnyIO task group
 
 
 @contextmanager
-def task_group(scope: CancelScope | None = None) -> Iterator[TaskGroup]:
-    threads: list[Future[None]] = []
-    with CancelScope.activate(scope or CancelScope()) as tg_scope:
-        tg = TaskGroup(tg_scope, threads)  # max_size (via semaphore)?
-        with ensure_tasks_completion(tg_scope, threads):
+def task_group(thread_pool: ThreadPoolExecutor | None = default_thread_pool) -> Iterator[TaskGroup]:
+    tasks: list[Future[Any]] = []
+    with CancelScope.activate(CancelScope()) as tg_scope:
+        tg = TaskGroup(tg_scope, tasks, thread_pool)  # max_size (via semaphore)?
+        with ensure_tasks_completion(tg_scope, tasks):
             yield tg
+
+
+def channel() -> Channel[Any]:
+    return Channel()
+
+
+@dc.dataclass(slots=True)
+class ChannelState[T]:
+    buffer: deque[T]  # Thread-safe
+    open_send_channels: int
+    open_receive_channels: int
+    not_empty: threading.Condition
+    _lock: threading.RLock
+
+    def __init__(self):
+        self.buffer = deque()
+        self.open_send_channels = 0
+        self.open_receive_channels = 0
+        self._lock = threading.RLock()
+        self.not_empty = threading.Condition(self._lock)
+
+    def __enter__(self) -> Self:
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        if self.open_send_channels == 0 or self.open_receive_channels == 0:
+            self.not_empty.notify_all()
+        self._lock.release()
+
+
+class Channel[T](_base.Channel[T]):
+    def __init__(self):
+        self._state = ChannelState[T]()
+
+    def open_receiver(self) -> ReceiveChannel[T]:
+        with self._state as state:
+            state.open_receive_channels += 1
+            return ReceiveChannel(state)
+
+    def open_sender(self) -> SendChannel[T]:
+        with self._state as state:
+            state.open_send_channels += 1
+            return SendChannel(state)
+
+
+class SendChannel[T](_base.SendChannel[T]):
+    def __init__(self, state: ChannelState[T]) -> None:
+        self._state = state
+        self._closed = False
+
+    def put(self, item: T, /) -> None:
+        checkpoint()
+        with self._state as state:
+            if self._closed:
+                raise ClosedResourceError("send channel has been closed")
+            state.buffer.append(item)
+            state.not_empty.notify()
+
+    def close(self) -> None:
+        with self._state as state:
+            if not self._closed:
+                self._closed = True
+                state.open_send_channels -= 1
+
+
+class ReceiveChannel[T](_base.ReceiveChannel[T]):
+    def __init__(self, state: ChannelState[T]) -> None:
+        self._state = state
+        self._closed = False
+
+    def get(self) -> T:
+        while True:
+            if self._closed:
+                raise ClosedResourceError("receive channel has been closed")
+            checkpoint()
+            try:
+                return self._state.buffer.popleft()
+            except IndexError:
+                with self._state as state:
+                    if state.open_send_channels == 0:
+                        raise EndOfChannel("no more senders")
+                    state.not_empty.wait(timeout=CHECK_INTERVAL)
+
+    def close(self) -> None:
+        with self._state as state:
+            if not self._closed:
+                self._closed = True
+                state.open_receive_channels -= 1
