@@ -4,29 +4,23 @@ import dataclasses as dc
 import logging
 import math
 import os
-import signal
-import threading
 import time
 from abc import ABC
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from concurrent.futures import Future
 from contextlib import contextmanager
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from google.cloud import bigquery as bq
 from google.cloud.bigquery_storage_v1 import BigQueryReadClient
 from google.cloud.bigquery_storage_v1 import types as bq_storage
 
-from . import config
-from .concurrent import EventView, SendChannel, ReceiveChannel, threadtools, CancelScope
-from . import concurrent
-from .concurrent._base import ConditionView, FutureView
-from .flow import HandlerManager
+from . import concurrent, config, flow
+from .concurrent import Event, EventView, SendChannel, ReceiveChannel, threadtools, CancelScope, Channel
 
 logger = logging.getLogger("bunryu")
 
-WAIT_DEFAULT_DURATION = 1  # Seconds, when waiting for progress during execution
+WAIT_DEFAULT_DURATION = 1.0  # Seconds, when waiting for progress during execution
 
 PROGRESS_SPAN_LENGTH = 30  # Number of snapshots
 PROGRESS_SPANS_TO_KEEP = 3  # Number of the most recent spans to keep in memory
@@ -48,109 +42,25 @@ def create_bq_storage_client() -> BigQueryReadClient:
     return BigQueryReadClient()
 
 
-class BqReadClientFactory:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._client: BigQueryReadClient | None = None
-        self._pid: int | None = None
-
-    def _create_client(self) -> None:
-        with self._lock:
-            if self._client is not None:
-                return
-            self._client = BigQueryReadClient()
-            self._pid = os.getpid()
-
-    @contextmanager
-    def __call__(self):
-        if self._client is None:
-            self._create_client()
-        assert self._client
-        assert os.getpid() == self._pid, f"{self.__class__.__name__} is already initialized (in another process)"
-        yield self._client
-
-
 @dc.dataclass(slots=True)
 class Execution:
-    source: bq.QueryJob | None
+    shutting_down: Event  # TODO EventView
+    completed: EventView
+
+    source: bq.QueryJob | None = None
     """Prepare source table (from a query) step progress."""
-    transfer: TransferProgress | None
+    transfer: TransferProgress | None = None
     """Transfer step progress."""
-
-    state_message: str
-    # state_changed: ConditionView
-    # _state_changed: threading.Condition
-
-    shutting_down: EventView
-    _shutting_down: threading.Event
-    # _cancellation_handlers: list[Callable[[], None]]
-
-    _source: FutureView[None]
-
-    @classmethod
-    @contextmanager
-    def start(cls, target: Callable[..., None], /, *args, **kwargs):
-
-        exec_source = Future()
-        execution = Execution(exec_source)
-
-        return execution
-
-    def __init__(self, exec_source: Future[None]):
-        self.source = None
-        self.transfer = None
-        self.state_message = "Not started"
-        # self._state_changed = self.state_changed = threading.Condition()
-        # self.cancelled = threading.Event()
-        # self._cancellation_handlers = []
-        self._source = exec_source
-
-    @property
-    def is_completed(self) -> bool:
-        return self._source.done()
-
-    # @property
-    # def is_cancelled(self) -> bool:
-    #     return self.cancelled.is_set()
-
-    # def wait(self, duration: float = WAIT_DEFAULT_DURATION, /) -> None:
-    #     self.cancelled.wait(timeout=duration)
-    #     self.raise_if_cancelled()
-
-    def change_state(self, message: str) -> None:
-        if self.state_message == message:
-            return
-        self.state_message = message
-        # current_change_event = cast(threading.Event, self.state_changed)
-        # self.state_changed = threading.Event()
-        # current_change_event.set()
-        # self._state_changed.notify_all()
-
-    # def raise_if_cancelled(self) -> None:
-    #     if self.is_cancelled:
-    #         raise ExecutionExit("Execution was cancelled")
-
-    def result(self, timeout: float | None = None) -> None:
-        concurrent.checkpoint()
-        return self._source.result(timeout=timeout)
-
-    # def cancel(self) -> None:
-    #     cast(threading.Event, self.cancelled).set()
-    #     for handler in self._cancellation_handlers:
-    #         handler()
-    #
-    # def register_cancellation_handler(self, handler: Callable[[], None]) -> None:
-    #     self._cancellation_handlers.append(handler)
 
 
 def prepare_bq_source_table(execution: Execution, source_config: config.Source, /) -> bq.TableReference:
     if isinstance(source_config, config.QuerySource):
-        execution.change_state("Preparing source table from the query...")
+        logger.info("Preparing source table from the query...")  # TODO Maybe execution.logger?..
         bq_client = create_bq_client(source_config.project)
         execution.source = query_job = bq_client.query(source_config.query)
 
         while not query_job.done():
-            execution.wait()  # To respect the cancellation
+            concurrent.wait(WAIT_DEFAULT_DURATION)
 
         # Get the destination table for the query results.
         #
@@ -275,8 +185,8 @@ class TransferProgress:
     def create(cls, bq_session: bq_storage.ReadSession, events_reader: ReceiveChannel[StreamProgressEvent], /):
         progress = cls(bq_session, events_reader)
         with threadtools.task_group() as tg:
-            tg.start_soon(progress._run_progress_observer, tg.scope)
-            tg.start_soon(progress._run)
+            tg.start_soon(progress._process_events, tg.scope)
+            tg.start_soon(progress._move_timeline)
             yield progress
 
     def __init__(self, bq_session: bq_storage.ReadSession, events_reader: ReceiveChannel[StreamProgressEvent], /):
@@ -289,7 +199,7 @@ class TransferProgress:
         self._last_spans = deque(maxlen=PROGRESS_SPANS_TO_KEEP)
         self._last_spans.appendleft(TransferProgressSpan())
 
-    def _run_progress_observer(self, scope: CancelScope) -> None:
+    def _process_events(self, exec_scope: CancelScope) -> None:
         for state in self._progress_events:
             stream_progress = self._streams[state.bq_stream]
             current_span = self.current_span
@@ -319,9 +229,9 @@ class TransferProgress:
                     self.errors.add(error_type, error_message)
                 case _:
                     logger.error(f"Unknown progress event type: {type(state).__name__}, ignore")
-        scope.cancel()
+        exec_scope.cancel()
 
-    def _run(self):
+    def _move_timeline(self):
         snapshots_left = PROGRESS_SPAN_LENGTH
         while True:
             concurrent.wait(PROGRESS_SNAPSHOT_INTERVAL)
@@ -437,55 +347,51 @@ class BqStreamProgressReporter:
         self._progress_events.put(WriteFailed(self.bq_stream, num_rows, error_type, error_message))
 
 
-type StreamHandlerFactory = Callable[[BqStreamProgressReporter], HandlerManager[BqRow]]
+type StreamHandlerFactory = Callable[[BqStreamProgressReporter], flow.HandlerManager[BqRow]]
 
 
+# Must be picklable, for multiprocessing (so we can spawn workers with it)
 class BqStreamProcessor:
     def __init__(
         self,
         bq_session: bq_storage.ReadSession,
         handler_factory: StreamHandlerFactory,
-        progress_events: SendChannel[StreamProgressEvent],
+        progress_events: Channel[StreamProgressEvent],
         shutting_down: EventView,
     ) -> None:
         self._bq_session = bq_session
         self._handler_factory = handler_factory
-        self._progress_events = progress_events
+        self._progress = progress_events
         self._shutting_down = shutting_down
-        self._bq_storage_client: BigQueryReadClient | None = None
-
-    def __enter__(self):  # Once (ThreadExecutor), once per worker process (WorkerThreadExecutor)
-        self._bq_storage_client = create_bq_storage_client()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        assert self._bq_storage_client
-        self._bq_storage_client.transport.close()
 
     @contextmanager
-    def _process(self, bq_stream: BqReadStream, /):
-        try:
-            self._progress_events.put(ProcessingStarted(bq_stream))
-            yield
-            self._progress_events.put(ProcessingCompleted(bq_stream))
-        except Exception as e:
-            self._progress_events.put(ProcessingFailed.from_exception(bq_stream, e))
-            raise
+    def __call__(self):
+        @contextmanager
+        def report(bq_stream: BqReadStream, /):
+            try:
+                progress_events.put(ProcessingStarted(bq_stream))
+                yield
+                progress_events.put(ProcessingCompleted(bq_stream))
+            except Exception as e:
+                progress_events.put(ProcessingFailed.from_exception(bq_stream, e))
+                raise
 
-    def __call__(self, bq_stream: BqReadStream, /) -> None:
-        assert self._bq_storage_client, "not initialized, use it in a context manager"
-        with self._process(bq_stream):
-            progress_reporter = BqStreamProgressReporter(bq_stream, self._progress_events)
-            with self._handler_factory(progress_reporter) as h:
-                rows_processed = 0
-                for row in bq_stream.read_rows(self._bq_storage_client, self._bq_session):
-                    h(row)
-                    rows_processed += 1
-                    if rows_processed % 10 == 0:  # To avoid too many events
-                        self._progress_events.put(RowsProcessed(bq_stream, rows_processed))
-                        rows_processed = 0
-                    if self._shutting_down.is_set():
-                        break
+        def process(bq_stream: BqReadStream, /) -> None:
+            with report(bq_stream):
+                progress_reporter = BqStreamProgressReporter(bq_stream, progress_events)
+                with self._handler_factory(progress_reporter) as h:
+                    rows_processed = 0
+                    for row in bq_stream.read_rows(bq_storage_client, self._bq_session):
+                        h(row)
+                        rows_processed += 1
+                        if rows_processed % 10 == 0:  # To avoid too many events
+                            progress_events.put(RowsProcessed(bq_stream, rows_processed))
+                            rows_processed = 0
+                        if self._shutting_down.is_set():
+                            break
+
+        with (bq_storage_client := create_bq_storage_client()), self._progress.open_sender() as progress_events:
+            yield process
 
 
 @dc.dataclass(frozen=True, slots=True)

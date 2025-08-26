@@ -94,7 +94,7 @@ def flatten[T]() -> HandlerPipeline[T, Iterable[T]]:
 
 def buffer(max_size: int) -> HandlerPipeline[list[Any], Any]:
     @handler_middleware
-    def decorator(next_h: Handler[list[T]]):
+    def decorator[T](next_h: Handler[list[T]]):
         items_buffer: list[T] = []
 
         def handler(item: T):

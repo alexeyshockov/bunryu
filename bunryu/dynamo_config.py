@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from .concurrent.executor import ThreadExecutor, WorkerThreadExecutor
+from .concurrent.executor import ThreadExecutor
 from .config import Source, read_config
 
 type Destination = StaticDestination | DynamicDestination
@@ -18,17 +18,16 @@ class DynamoTransfer(BaseModel):
     destination: Destination
     streams_start: int = 10
     streams_max_in_flight: int = 50
-    streams_stabilisation_window: int = 15  # Seconds, to wait before adding more DynamoDB writers
+    streams_stabilisation_window: int = 15
+    "Seconds, to wait before adding more DynamoDB writers"
     throttling_threshold: float = 0.1
-    """Start processing the next stream if throttling is below the threshold (during the stabilisation window)"""
-    executor_type: Literal["thread_pool", "worker_pool"] = "worker_pool"
+    "Start processing the next stream if throttling is below the threshold (during the stabilisation window)"
+    executor_type: Literal["thread", "worker_thread"] = "thread"
 
     @property
-    def executor_factory(self) -> type[ThreadExecutor | WorkerThreadExecutor]:
-        return WorkerThreadExecutor if self.executor_type == "worker_pool" else ThreadExecutor
-
-    def table_for(self, row: Mapping[str, Any]) -> str:
-        pass  # FIXME
+    def executor_factory(self) -> type[ThreadExecutor]:  # type[ThreadExecutor | WorkerThreadExecutor]
+        # return WorkerThreadExecutor if self.executor_type == "worker_pool" else ThreadExecutor
+        return ThreadExecutor
 
 
 class FailIfNotExists(BaseModel):
@@ -52,10 +51,16 @@ class StaticDestination(BaseDestination):  # TODO Better name
     table: str  # Template, e.g. "orders_${inputs.country_code}"
     """Table name or table ARN"""
 
+    def table_for(self, _) -> str:
+        return self.table
+
 
 class DynamicDestination(BaseDestination):
     tables: str  # Template, e.g. "project_name_${row.model_name}_${row.model_version}"
     """Table name or table ARN"""
+
+    def table_for(self, row: Mapping[str, Any]) -> str:
+        pass  # FIXME
 
 
 def read_transfer_config(file_path: Path | str, **context: Any) -> DynamoTransfer:

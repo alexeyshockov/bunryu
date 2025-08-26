@@ -120,8 +120,13 @@ def task_group(thread_pool: ThreadPoolExecutor | None = default_thread_pool) -> 
             yield tg
 
 
-def channel() -> Channel[Any]:
-    return Channel()
+def channel() -> tuple[SendChannel[Any], ReceiveChannel[Any]]:
+    with ChannelState() as state:
+        state.open_send_channels += 1
+        tx = SendChannel(state)
+        state.open_receive_channels += 1
+        rx = ReceiveChannel(state)
+        return tx, rx
 
 
 @dc.dataclass(slots=True)
@@ -130,44 +135,34 @@ class ChannelState[T]:
     open_send_channels: int
     open_receive_channels: int
     not_empty: threading.Condition
-    _lock: threading.RLock
 
     def __init__(self):
         self.buffer = deque()
         self.open_send_channels = 0
         self.open_receive_channels = 0
-        self._lock = threading.RLock()
-        self.not_empty = threading.Condition(self._lock)
+        self.not_empty = threading.Condition()
 
     def __enter__(self) -> Self:
-        self._lock.acquire()
+        self.not_empty.acquire()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         if self.open_send_channels == 0 or self.open_receive_channels == 0:
             self.not_empty.notify_all()
-        self._lock.release()
-
-
-class Channel[T](_base.Channel[T]):
-    def __init__(self):
-        self._state = ChannelState[T]()
-
-    def open_receiver(self) -> ReceiveChannel[T]:
-        with self._state as state:
-            state.open_receive_channels += 1
-            return ReceiveChannel(state)
-
-    def open_sender(self) -> SendChannel[T]:
-        with self._state as state:
-            state.open_send_channels += 1
-            return SendChannel(state)
+        self.not_empty.release()
 
 
 class SendChannel[T](_base.SendChannel[T]):
     def __init__(self, state: ChannelState[T]) -> None:
         self._state = state
         self._closed = False
+
+    def clone(self):
+        with self._state as state:
+            if self._closed:
+                raise ClosedResourceError("send channel is already closed")
+            state.open_send_channels += 1
+        return SendChannel(state)
 
     def put(self, item: T, /) -> None:
         checkpoint()
@@ -188,6 +183,13 @@ class ReceiveChannel[T](_base.ReceiveChannel[T]):
     def __init__(self, state: ChannelState[T]) -> None:
         self._state = state
         self._closed = False
+
+    def clone(self):
+        with self._state as state:
+            if self._closed:
+                raise ClosedResourceError("receive channel is already closed")
+            state.open_receive_channels += 1
+        return ReceiveChannel(state)
 
     def get(self) -> T:
         while True:

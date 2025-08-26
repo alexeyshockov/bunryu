@@ -1,8 +1,7 @@
 import logging
-import math
+import signal
 import time
 
-from rich import Console
 from rich.console import RenderableType
 from rich.layout import Layout
 from rich.live import Live
@@ -10,6 +9,7 @@ from rich.panel import Panel
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
+from . import concurrent
 from .app import Execution, TransferProgress
 
 
@@ -18,9 +18,9 @@ class LoggingProgressMonitor:
         self._logger = logger
 
     def observe(self, execution: Execution, /):
-        while not execution.is_completed:
-            self._report_progress(p)
-            time.sleep(10.0)
+        while not execution.is_completed.is_set():
+            self._report_progress(execution.transfer)
+            concurrent.wait(10.0)
 
     def _report_progress(self, progress: TransferProgress):
         self._logger.info(
@@ -99,23 +99,17 @@ class RichProgressMonitor:
         self._console = console
 
     def observe(self, execution: Execution, /):
-        import signal
+        # TODO logging.StreamHandler.setStream(self._console.file) — to print to Rich...
+        # No, just replace the handler, that's enough
 
-        def handle_shutdown(signal_code, _):
-            execution.cancel()
-
-        signal.signal(signal.SIGINT, handle_shutdown)
-        signal.signal(signal.SIGTERM, handle_shutdown)
-
-        # First Ctrl-C — set shutdown flag
+        # First Ctrl-C — graceful shutdown
         # Second Ctrl-C — cancel the execution scope and restore the original signal handler
-        # Third Ctrl-C — KeyboardInterrupt (default behavior)
-
+        # Third Ctrl-C — KeyboardInterrupt (default behavior) — hope for the best
         layout = ExecutionLayout(execution)
         with Live(layout, console=self._console):
-            try:
-                time.sleep(math.inf)  # Do not exit immediately after the transfer is done
-            except KeyboardInterrupt:
-                execution.cancel()
-                # TODO Show immediately that the execution is cancelled
-                execution.result()
+            with concurrent.open_signal_receiver(signal.SIGINT, signal.SIGTERM) as signals:
+                for _ in signals:
+                    if not execution.shutting_down.is_set():
+                        execution.shutting_down.set()
+                    else:
+                        break

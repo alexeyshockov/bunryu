@@ -1,81 +1,38 @@
 from __future__ import annotations
 
 import contextvars
+import dataclasses as dc
 import random
+import signal
+import sys
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections import deque
+from collections.abc import Iterable, Iterator, Callable
 from concurrent.futures import Future
 from concurrent.futures import wait as wait_futures
 from contextlib import contextmanager, AbstractContextManager
 from math import inf
 from typing import Any, Protocol, Self, overload
-import dataclasses as dc
 
-CHECK_INTERVAL = 0.1  # seconds, sleep time between cancellation checks
+CHECK_INTERVAL = 0.1  # Seconds, wait time between cancellation checks
 
-
-# Unbounded queue (FIFO) for sending and receiving items of type T
-class Channel[T](Protocol):
-    def open_receiver(self) -> ReceiveChannel[T]: ...
-
-    def open_sender(self) -> SendChannel[T]: ...
+DEADLINE_CHECK_INTERVAL = 0.01  # Seconds, how often to check for deadline expiry
 
 
-class ReceiveChannel[T](Protocol):
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self.close()
-
-    def __iter__(self) -> Iterator[T]:
-        while True:
-            try:
-                yield self.get()
-            except EndOfChannel:
-                break
-
-    # Raises:
-    # EndOfChannel – if the sender has been closed cleanly, and no more objects are coming. This is not an error condition.
-    # ClosedResourceError – if you previously closed this ReceiveChannel object.
-    # BrokenResourceError – if something has gone wrong, and the channel is broken.
-    def get(self) -> T: ...
-
-    def close(self): ...
+class Clock(Protocol):
+    def current_time(self) -> float: ...
 
 
-class SendChannel[T](Protocol):
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self.close()
-
-    # Raises:
-    # BrokenResourceError – if something has gone wrong, and the channel is broken. For example, you may get this if the receiver has already been closed.
-    # ClosedResourceError – if you previously closed this SendChannel object, or if another task closes it while send() is running.
-    def put(self, item: T, /) -> None: ...
-
-    def close(self) -> None: ...
+class SystemClock(Clock):
+    def current_time(self) -> float:
+        # See:
+        #  - https://github.com/python-trio/trio/issues/33
+        #  - https://github.com/python-trio/trio/issues/1586
+        return time.monotonic()
 
 
-class BrokenResourceError(Exception):
-    pass
-
-
-class ClosedResourceError(Exception):
-    pass
-
-
-class EndOfChannel(Exception):
-    pass
-
-
-class ConditionView(Protocol):
-    def acquire(self, blocking: bool = ..., timeout: float = ...) -> bool: ...
-    def release(self) -> None: ...
-    def wait(self, *, timeout: float | None = None) -> bool: ...
+_clock = SystemClock()
 
 
 class EventView(Protocol):
@@ -96,6 +53,108 @@ class FutureView[T](Protocol):
     def exception(self, *, timeout: float | None = None) -> BaseException | None: ...
 
     def done(self) -> bool: ...
+
+
+# Simple version of open_signal_receiver from Trio/AnyIO
+@contextmanager
+def open_signal_receiver(*signals: int) -> Iterator[Iterable[int]]:
+    received = deque()
+    original_handlers = {}
+    def handler(signum, frame):
+        received.append(signum)
+
+    def receiver():
+        while True:
+            try:
+                while True:
+                    yield received.popleft()
+            except IndexError:
+                wait(CHECK_INTERVAL)
+
+    try:
+        for sig in signals:
+            original_handlers[sig] = signal.signal(sig, handler)
+        yield receiver()
+    finally:
+        for sig in signals:
+            signal.signal(sig, original_handlers[sig])
+
+
+# class CancelableEventView(Event):
+#     def __init__(self, source: Event) -> None:
+#         super().__init__()
+#         self._source = source
+#
+#     def set(self) -> None:
+#         self._source.set()
+#
+#     def is_set(self) -> bool:
+#         return self._source.is_set()
+#
+#     def wait(self, *, timeout: float | None = None) -> bool:
+#         duration = timeout if timeout is not None else inf
+#         start_time = _clock.current_time()
+#         while duration > 0:
+#             checkpoint()
+#             if self._source.wait(timeout=duration):
+#                 checkpoint()
+#                 return True  # Event was set
+#             duration -= _clock.current_time() - start_time
+#         return False
+
+
+class ReceiveChannel[T](Protocol):
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+    def __iter__(self) -> Iterator[T]:
+        while True:
+            try:
+                yield self.get()
+            except EndOfChannel:
+                break
+
+    def clone(self) -> ReceiveChannel[T]: ...
+
+    # Raises:
+    # EndOfChannel – if the sender has been closed cleanly, and no more objects are coming. This is not an error condition.
+    # ClosedResourceError – if you previously closed this ReceiveChannel object.
+    # BrokenResourceError – if something has gone wrong, and the channel is broken.
+    def get(self) -> T: ...
+
+    def close(self): ...
+
+
+class SendChannel[T](Protocol):
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+    def clone(self) -> SendChannel[T]: ...
+
+    # Raises:
+    # BrokenResourceError – if something has gone wrong, and the channel is broken. For example, you may get this if the receiver has already been closed.
+    # ClosedResourceError – if you previously closed this SendChannel object, or if another task closes it while send() is running.
+    def put(self, item: T, /) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class BrokenResourceError(Exception):
+    pass
+
+
+class ClosedResourceError(Exception):
+    pass
+
+
+class EndOfChannel(Exception):
+    pass
 
 
 # Stack (LIFO) of active cancel scopes
@@ -129,6 +188,16 @@ def wait(duration_min: float, duration_max: float | None = None) -> None:
         time.sleep(duration)
 
 
+# To set a timeout use a cancel scope (move_on_after, etc.)
+# Useful in combination with concurrent.notify_all()
+def wait_for(predicate: Callable[[], bool], /) -> None:
+    if cs := _cancel_scopes.get():
+        cs.wait_for(predicate)
+    else:
+        while not predicate():
+            time.sleep(CHECK_INTERVAL)
+
+
 def wait_forever() -> None:
     if cs := _cancel_scopes.get():
         cs.wait_til_canceled()
@@ -137,16 +206,27 @@ def wait_forever() -> None:
             time.sleep(1)
 
 
+# Useful in combination with concurrent.wait_for()
+def notify_all() -> None:
+    if cs := _cancel_scopes.get():
+        cs.notify_changed()
+
+
+
 class TaskCancelled(Exception):
     def __init__(self, scope: CancelScope) -> None:
         super().__init__("task execution was cancelled")
         self.scope = scope
 
 
-@dc.dataclass(frozen=True, slots=True)
+@dc.dataclass(slots=True, unsafe_hash=True)  # Actually immutable
 class EnteredScope:
     scope: CancelScope
-    entered_at: float = dc.field(init=False, default_factory=time.monotonic)
+    entered_at: float
+
+    def __init__(self, scope: CancelScope) -> None:
+        self.scope = scope
+        self.entered_at = _clock.current_time()
 
 
 @dc.dataclass(slots=True)
@@ -175,10 +255,10 @@ class CancelStack:
             return True
 
     def checkpoint(self) -> None:
-        now = time.monotonic()
+        now = _clock.current_time()
         for es in self._scopes:
             if (es.entered_at + es.scope._relative_deadline) <= now:
-                es.scope.cancel()
+                es.scope.cancel()  # TODO Run a separate thread for it
             if es.scope.cancel_called:
                 raise TaskCancelled(es.scope)
             if es.scope._shield:
@@ -188,12 +268,20 @@ class CancelStack:
         checkpoint()
         if duration <= 0:
             return
-        start_time = time.monotonic()
+        start_time = _clock.current_time()
         while duration > 0:
             with self._changed:
                 if self._changed.wait(timeout=duration):
                     checkpoint()
-            duration -= time.monotonic() - start_time
+            duration -= _clock.current_time() - start_time
+
+    def wait_for(self, predicate: Callable[[], bool]) -> None:
+        checkpoint()
+        # We cannot simply use threading.Condition.wait_for() because we need to checkpoint() periodically
+        while not predicate():
+            with self._changed:
+                if self._changed.wait(timeout=CHECK_INTERVAL):
+                    checkpoint()  #
 
     def wait_til_canceled(self) -> None:
         checkpoint()

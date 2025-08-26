@@ -3,12 +3,10 @@ from __future__ import annotations
 import datetime
 import itertools
 import logging
-import os
 import statistics
 import sys
 import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,7 +18,7 @@ from botocore.exceptions import ClientError
 from google.cloud import bigquery as bq
 from tenacity import Retrying, retry_if_exception, stop_after_delay, wait_exponential_jitter
 
-from . import dynamo_config, flow, concurrent
+from . import dynamo_config, flow, concurrent, threadtools
 from .app import (
     PROGRESS_SPAN_LENGTH,
     WAIT_DEFAULT_DURATION,
@@ -31,9 +29,8 @@ from .app import (
     TransferProgress,
     create_bq_client,
     prepare_bq_source_table,
-    prepare_bq_storage_session,
+    prepare_bq_storage_session, BqStreamProcessor,
 )
-from .flow import HandlerManager
 from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
 
 try:
@@ -65,7 +62,11 @@ LOGIC_ERRORS = [
     "ValidationException",
 ]
 
+# See https://botocore.amazonaws.com/v1/documentation/api/latest/reference/config.html
 AWS_CONNECTION_PARAMS = Config(
+    max_pool_connections=10,  # FIXME Based on num of streams
+    connect_timeout=5,  # Seconds
+    read_timeout=5,  # Seconds
     # See https://boto3.amazonaws.com/v1/documentation/api/latest/guide/retries.html
     retries={  # type: ignore
         "max_attempts": 0,  # We will retry manually, with exponential backoff
@@ -91,28 +92,6 @@ def _get_dynamo_error_code(e: BaseException) -> str | None:
     return None
 
 
-class DynamoClientFactory:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._boto_client: CoreDynamoDBClient | None = None
-        self._pid: int | None = None
-
-    def _create_boto_client(self) -> None:
-        with self._lock:
-            if self._boto_client is not None:
-                return
-            self._boto_client = create_boto_client()
-            self._pid = os.getpid()
-
-    @contextmanager
-    def __call__(self, progress: BqStreamProgressReporter):
-        if self._boto_client is None:
-            self._create_boto_client()
-        assert os.getpid() == self._pid, f"{self.__class__.__name__} is already initialized (in another process)"
-        assert self._boto_client
-        yield DynamoClient(self._boto_client, progress)
-
-
 class DynamoClient:
     def __init__(self, boto_client: CoreDynamoDBClient, progress: BqStreamProgressReporter):
         self.progress = progress
@@ -136,23 +115,19 @@ class DynamoClient:
         concurrent.wait(seconds)
         self.progress.report_resumed()
 
-    def _write_batch(self, table_arn: str, items: list) -> list:
+    # See https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_BatchWriteItem.html
+    def _write_batch(self, items: Mapping[str, Collection]) -> Mapping[str, Collection]:
         response = self._boto_client.batch_write_item(
-            RequestItems={  # type: ignore
-                table_arn: items
-            }
+            RequestItems=items
         )
-        table_unprocessed_items = []
-        if unprocessed_items := response.get("UnprocessedItems"):
-            table_unprocessed_items = list(unprocessed_items.values())[0]
-        return table_unprocessed_items
+        return response.get("UnprocessedItems", {})
 
-    def write_batch(self, table_arn: str, items: list) -> None:
-        assert len(items) <= 25, "Batch size exceeds the maximum allowed size of 25 items"  # DynamoDB limit
+    def write_batch(self, items: Mapping[str, Collection]) -> None:
+        assert len(items.values()) <= 25, "Batch size exceeds the maximum allowed size of 25 items"  # DynamoDB limit
         payload = items
         for attempt in self.retryer:
             with attempt:
-                if unprocessed := self._write_batch(table_arn, payload):
+                if unprocessed := self._write_batch(payload):
                     payload = unprocessed  # Retry with unprocessed items only
                     raise UnprocessedItemsError()
 
@@ -191,7 +166,7 @@ GROUP BY {columns_part}
     return query_job.result()
 
 
-def _ensure_dest_tables(execution: Execution, config: dynamo_config.Destination) -> None:
+def _ensure_dest_tables(source_table: bq.TableReference, config: dynamo_config.Destination) -> None:
     def ensure_active_table(table_name: str, table_status: str | None) -> None:
         if table_status is None:
             try:
@@ -209,21 +184,23 @@ def _ensure_dest_tables(execution: Execution, config: dynamo_config.Destination)
         if table_status == "ACTIVE":
             return
         if table_status != "CREATING":
-            raise RuntimeError(f"Destination table {config.table_arn} is in unexpected state: {table_status}")
+            raise RuntimeError(f"Destination table {table_name} is in unexpected state: {table_status}")
         while table_status == "CREATING":
-            execution.wait(CHECK_INTERVAL)
-            boto_resp = boto_client.describe_table(TableName=config.table_arn)
+            concurrent.wait(CHECK_INTERVAL)
+            boto_resp = boto_client.describe_table(TableName=table_name)
             ensure_active_table(table_name, boto_resp["Table"].get("TableStatus", "UNKNOWN"))
 
     boto_client = create_boto_client()
     if isinstance(config, dynamo_config.StaticDestination):
         return ensure_active_table(config.table, None)
     else:
+        source_columns = ["model_name", "model_version"]  # FIXME Parse config
+        source_variations = prepare_source_variations(source_table, config, columns=source_columns)
         # For dynamic destinations, we need to ensure that the table exists for each row
-        for row in execution.transfer.streams:
+        for row in source_variations:
             table_name = config.table_for(row)
             if not table_name:
-                raise ValueError(f"Destination table name is not specified for row: {row}")
+                raise ValueError(f"Destination table name is not specified for variant: {row}")
             ensure_active_table(table_name, None)
 
 
@@ -259,31 +236,22 @@ class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
 def run(
     execution: Execution,
     config: dynamo_config.DynamoTransfer,
-    handler_factory: Callable[[BqStreamProgressReporter], HandlerManager[BqRow]],
+    handler_factory: Callable[[BqStreamProgressReporter], flow.HandlerManager[BqRow]],
 ) -> None:
     table_ref = prepare_bq_source_table(execution, config.source)
 
-    _ensure_dest_table(execution, config.destination)
+    _ensure_dest_tables(execution, table_ref, config.destination)
     bq_session = prepare_bq_storage_session(table_ref, config.source)
 
-    progress_events, progress_events_reader = config.executor_factory.create_queue()
+    progress_updater, progress_reader = config.executor_factory.create_queue()
 
-    execution.transfer = progress = TransferProgress(bq_session, progress_events_reader)
-    progress.start()
-
-    processing_limiter = StreamsLimiter(config, progress)
-
-    stream_processor = StreamProcessor(bq_session, handler_factory, progress_events)
-    with config.executor_factory.create(stream_processor) as executor:
-        for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
-            executor.start(BqReadStream(bq_stream))
-
-
-def start(
-    config: dynamo_config.DynamoTransfer,
-    handler_factory: Callable[[BqStreamProgressReporter], HandlerManager[BqRow]] | None = None,
-) -> Execution:
-    return Execution.start(run, config, handler_factory or DefaultHandlerFactory(config.destination))
+    with TransferProgress.create(bq_session, progress_reader) as progress:
+        execution.transfer = progress
+        processing_limiter = StreamsLimiter(config, progress)
+        stream_processor = BqStreamProcessor(bq_session, handler_factory, progress_updater, execution.shutting_down)
+        with config.executor_factory.create(stream_processor) as executor:
+            for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
+                executor.start(BqReadStream(bq_stream))
 
 
 # An instance is created in each worker process, separately
@@ -304,7 +272,7 @@ class DefaultHandlerFactory:
         self._client_lock = threading.Lock()
         self._boto_client = None
 
-    def __call__(self, progress: BqStreamProgressReporter) -> HandlerManager[BqRow]:
+    def __call__(self, progress: BqStreamProgressReporter) -> flow.HandlerManager[BqRow]:
         with self._client_lock:  # To create it only once, for all the parallel streams in this process
             if self._boto_client is None:
                 self._boto_client = create_boto_client()
@@ -316,9 +284,13 @@ class DefaultHandlerFactory:
         def write_rows():
             # TODO WriteFailed & WriteSuccess events...
             def _write(payload: Collection[Row] | Row) -> None:
-                items = cast(Collection[Row], [payload] if isinstance(payload, Mapping) else payload)
-                requests = [{"PutRequest": {"Item": item}} for item in items]
-                dynamo_client.write_batch(self._config.table_arn, requests)
+                rows = cast(Collection[Row], [payload] if isinstance(payload, Mapping) else payload)
+                assert len(rows) > 0
+                requests = {}
+                for row in rows:
+                    table_arn = self._config.table_for(row)
+                    requests.setdefault(table_arn, []).append({"PutRequest": {"Item": row}})
+                dynamo_client.write_batch(requests)
 
             yield _write
 
@@ -345,8 +317,11 @@ def cli(interactive: bool, inputs: Collection[str], transfer_config_path: Path |
 
     progress_monitor = RichProgressMonitor() if interactive else LoggingProgressMonitor(logger)
 
-    with Execution.start(run, transfer_config, handler_factory) as execution:
+    with threadtools.task_group() as tg:
+        execution = Execution()  # FIXME
+        tg.start_soon(run, execution, transfer_config, handler_factory)
         progress_monitor.observe(execution)
+        tg.scope.cancel()
 
 
 if __name__ == "__main__":

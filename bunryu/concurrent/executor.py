@@ -37,9 +37,9 @@ class ThreadExecutor[T]:
     @classmethod
     @contextmanager
     def create(cls, handler_factory: Callable[[], HandlerManager[T]], /) -> Iterator[ThreadExecutor[T]]:
-        with threadtools.task_group(thread_pool=None) as tg:
-            with handler_factory() as handler:
-                yield cls(handler, tg)
+        # As always, order matters: handler factory should be closed only after all the tasks are done
+        with handler_factory() as handler, threadtools.task_group(thread_pool=None) as tg:
+            yield cls(handler, tg)
 
     def __init__(self, handler: Handler[T], tg: threadtools.TaskGroup) -> None:
         self._handler = handler
