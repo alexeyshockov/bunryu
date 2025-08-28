@@ -9,7 +9,7 @@ from rich.panel import Panel
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
-from . import concurrent
+from . import concurrently
 from .app import Execution, TransferProgress
 
 
@@ -20,7 +20,7 @@ class LoggingProgressMonitor:
     def observe(self, execution: Execution, /):
         while not execution.is_completed.is_set():
             self._report_progress(execution.transfer)
-            concurrent.wait(10.0)
+            concurrently.wait(10.0)
 
     def _report_progress(self, progress: TransferProgress):
         self._logger.info(
@@ -107,7 +107,7 @@ class RichProgressMonitor:
         # Third Ctrl-C — KeyboardInterrupt (default behavior) — hope for the best
         layout = ExecutionLayout(execution)
         with Live(layout, console=self._console):
-            with concurrent.open_signal_receiver(signal.SIGINT, signal.SIGTERM) as signals:
+            with concurrently.open_signal_receiver(signal.SIGINT, signal.SIGTERM) as signals:
                 for _ in signals:
                     if not execution.shutting_down.is_set():
                         execution.shutting_down.set()

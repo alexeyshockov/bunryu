@@ -8,13 +8,12 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from typing import Any, cast, Self
+from typing import Any, Self
 
 from . import _base
-from ._base import CHECK_INTERVAL, ensure_tasks_completion
-from ._base import CancelScope, FutureView
-from ._base import ClosedResourceError, EndOfChannel
-from ._base import checkpoint
+from ._base import CHECK_INTERVAL, ensure_tasks_completion, checkpoint
+from ._base import CancelScope, FutureView, ClosedResourceError, EndOfChannel
+from ..flow import HandlerManager, Handler
 
 __all__ = [
     "CREATE_NEW_SCOPE",
@@ -23,6 +22,7 @@ __all__ = [
     "default_thread_pool",
     "to_thread",
     "task_group",
+    "ThreadExecutor",
 ]
 
 # Sentinel objects
@@ -209,3 +209,31 @@ class ReceiveChannel[T](_base.ReceiveChannel[T]):
             if not self._closed:
                 self._closed = True
                 state.open_receive_channels -= 1
+
+
+class ThreadExecutor[T]:
+    # @staticmethod
+    # def create_queue() -> tuple[SendChannel[Any], ReceiveChannel[Any]]:
+    #     return channel()
+    #
+    # @staticmethod
+    # def create_event() -> Event:
+    #     return threading.Event()
+
+    @classmethod
+    @contextmanager
+    def create(cls, handler_factory: Callable[[], HandlerManager[T]], /) -> Iterator[ThreadExecutor[T]]:
+        # As always, order matters: handler factory should be closed only after all the tasks are done
+        with handler_factory() as handler, task_group(thread_pool=None) as tg:
+            yield cls(handler, tg)
+
+    def __init__(self, handler: Handler[T], tg: TaskGroup) -> None:
+        self._handler = handler
+        self._tg = tg
+
+    def start(self, item: T, /) -> None:
+        self._tg.start_soon(self._handler, item)
+
+    @property
+    def scope(self) -> CancelScope:
+        return self._tg.scope

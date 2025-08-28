@@ -1,8 +1,8 @@
 import threading
 import time
 import pytest
-from bunryu.concurrent._thread import Channel
-from bunryu.concurrent._base import ClosedResourceError, EndOfChannel
+from bunryu.concurrently._thread import Channel
+from bunryu.concurrently._base import ClosedResourceError, EndOfChannel
 
 
 def test_basic_send_receive():

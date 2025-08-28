@@ -18,17 +18,16 @@ from botocore.exceptions import ClientError
 from google.cloud import bigquery as bq
 from tenacity import Retrying, retry_if_exception, stop_after_delay, wait_exponential_jitter
 
-from . import dynamo_config, flow, concurrent, threadtools
+from . import dynamo_config, flow, concurrently, threadtools
 from .app import (
     PROGRESS_SPAN_LENGTH,
     WAIT_DEFAULT_DURATION,
     BqReadStream,
     BqRow,
-    Execution,
+    ThreadExecution,
     BqStreamProgressReporter,
     TransferProgress,
     create_bq_client,
-    prepare_bq_source_table,
     prepare_bq_storage_session, BqStreamProcessor,
 )
 from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
@@ -112,7 +111,7 @@ class DynamoClient:
 
     def _wait_on_throttling(self, seconds):
         self.progress.report_paused()
-        concurrent.wait(seconds)
+        concurrently.wait(seconds)
         self.progress.report_resumed()
 
     # See https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_BatchWriteItem.html
@@ -152,7 +151,7 @@ class UnprocessedItemsError(Exception):
 def prepare_source_variations(
     source_table: bq.TableReference,
     config: dynamo_config.DynamoTransfer,
-    columns: Collection[str] = (),
+    columns: Collection[str],
 ) -> Iterable[Row]:
     assert columns, "At least one column must be specified to get the source variations"
     source_config = config.source
@@ -166,7 +165,7 @@ GROUP BY {columns_part}
     return query_job.result()
 
 
-def _ensure_dest_tables(source_table: bq.TableReference, config: dynamo_config.Destination) -> None:
+def _ensure_dest_tables(source_table: bq.TableReference, config: dynamo_config.DynamoTransfer) -> None:
     def ensure_active_table(table_name: str, table_status: str | None) -> None:
         if table_status is None:
             try:
@@ -175,7 +174,7 @@ def _ensure_dest_tables(source_table: bq.TableReference, config: dynamo_config.D
             except ClientError as e:
                 if _get_dynamo_error_code(e) != "ResourceNotFoundException":
                     raise
-                match config.if_not_exists:
+                match config.destination.if_not_exists:
                     case dynamo_config.FailIfNotExists():
                         raise
                     case dynamo_config.CreateIfNotExists(params=params):
@@ -186,22 +185,20 @@ def _ensure_dest_tables(source_table: bq.TableReference, config: dynamo_config.D
         if table_status != "CREATING":
             raise RuntimeError(f"Destination table {table_name} is in unexpected state: {table_status}")
         while table_status == "CREATING":
-            concurrent.wait(CHECK_INTERVAL)
+            concurrently.wait(CHECK_INTERVAL)
             boto_resp = boto_client.describe_table(TableName=table_name)
             ensure_active_table(table_name, boto_resp["Table"].get("TableStatus", "UNKNOWN"))
 
     boto_client = create_boto_client()
-    if isinstance(config, dynamo_config.StaticDestination):
-        return ensure_active_table(config.table, None)
-    else:
-        source_columns = ["model_name", "model_version"]  # FIXME Parse config
-        source_variations = prepare_source_variations(source_table, config, columns=source_columns)
+    if isinstance(config.destination, dynamo_config.StaticDestination):
+        ensure_active_table(config.destination.table, None)
+    elif isinstance(config.destination, dynamo_config.DynamicDestination):
+        source_columns = config.source_variation_columns()
+        source_variations = prepare_source_variations(source_table, config, source_columns)
         # For dynamic destinations, we need to ensure that the table exists for each row
-        for row in source_variations:
-            table_name = config.table_for(row)
-            if not table_name:
-                raise ValueError(f"Destination table name is not specified for variant: {row}")
-            ensure_active_table(table_name, None)
+        with threadtools.task_group() as tg:
+            for row in source_variations:
+                tg.start_soon(ensure_active_table, config.table_for(row), None)
 
 
 class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
@@ -225,39 +222,34 @@ class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
                 active_streams >= self._config.streams_max_in_flight
                 or self.throttling_rate >= self._config.throttling_threshold
             ):
-                concurrent.wait(CHECK_INTERVAL)
+                concurrently.wait(CHECK_INTERVAL)
                 continue
             yield  # Start processing the next stream
             if active_streams < self._config.streams_start:
                 continue  # Start the initial number of streams immediately
-            concurrent.wait(self._config.streams_stabilisation_window)
+            concurrently.wait(self._config.streams_stabilisation_window)
 
 
 def run(
-    execution: Execution,
+    execution: ThreadExecution,
     config: dynamo_config.DynamoTransfer,
     handler_factory: Callable[[BqStreamProgressReporter], flow.HandlerManager[BqRow]],
 ) -> None:
-    table_ref = prepare_bq_source_table(execution, config.source)
+    table_ref = execution.prepare_source(config.source)
 
-    _ensure_dest_tables(execution, table_ref, config.destination)
+    _ensure_dest_tables(table_ref, config)
     bq_session = prepare_bq_storage_session(table_ref, config.source)
 
-    progress_updater, progress_reader = config.executor_factory.create_queue()
-
-    with TransferProgress.create(bq_session, progress_reader) as progress:
-        execution.transfer = progress
+    with execution.start_transfer(bq_session, handler_factory) as (progress, executor):
         processing_limiter = StreamsLimiter(config, progress)
-        stream_processor = BqStreamProcessor(bq_session, handler_factory, progress_updater, execution.shutting_down)
-        with config.executor_factory.create(stream_processor) as executor:
-            for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
-                executor.start(BqReadStream(bq_stream))
+        for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
+            executor.start(BqReadStream(bq_stream))
 
 
-# An instance is created in each worker process, separately
+# Must be picklable, for multiprocessing (one instance per worker process)
 class DefaultHandlerFactory:
-    def __init__(self, dest_config: dynamo_config.Destination):
-        self._config = dest_config
+    def __init__(self, config: dynamo_config.DynamoTransfer):
+        self._config = config
         self._client_lock = threading.Lock()
         self._boto_client: CoreDynamoDBClient | None = None
 
@@ -295,30 +287,28 @@ class DefaultHandlerFactory:
             yield _write
 
         # TODO Handle errors (wrapper)
-        return flow.map(to_dynamo) >> flow.buffer(self._config.put_max_batch_size) >> write_rows()
+        return flow.map(to_dynamo) >> flow.buffer(self._config.destination.put_max_batch_size) >> write_rows()
 
 
 @click.command()
 @click.option("--interactive/--non-interactive", default=sys.stdout.isatty())
-# TODO Support environment variable for it, like BUNRYU_INPUTS="key1=value1,key2=value2", see
-# https://click.palletsprojects.com/en/stable/options/#multiple-options-from-environment-values
-@click.option("--set", multiple=True)  # Like in Helm, --set key=value
-@click.argument("transfer_config_path", type=click.Path(exists=True, dir_okay=False))
-# TODO Accept multiple paths and merge them (like values.yaml + values_prod.yaml in Helm)
-def cli(interactive: bool, inputs: Collection[str], transfer_config_path: Path | str):
+@click.argument("transfer_configs", nargs=-1, type=click.Path(exists=True, dir_okay=False))
+def cli(interactive: bool, configs: Iterable[Path | str]):
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
 
-    transfer_config = dynamo_config.read_transfer_config(transfer_config_path, inputs)
+    if not configs:
+        raise click.UsageError("At least one transfer config file must be specified")
+    transfer_config = dynamo_config.read_transfer_config(configs)
 
     # FIXME Just load the type... Or simply pass it as a string? No, load it here, to avoid import issues in workers
     # handler_factory = handler_factory or DefaultHandlerFactory(transfer_config.destination)
-    handler_factory = DefaultHandlerFactory(transfer_config.destination)
+    handler_factory = DefaultHandlerFactory(transfer_config)
 
     progress_monitor = RichProgressMonitor() if interactive else LoggingProgressMonitor(logger)
 
     with threadtools.task_group() as tg:
-        execution = Execution()  # FIXME
+        execution = Execution()
         tg.start_soon(run, execution, transfer_config, handler_factory)
         progress_monitor.observe(execution)
         tg.scope.cancel()

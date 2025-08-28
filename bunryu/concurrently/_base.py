@@ -4,20 +4,17 @@ import contextvars
 import dataclasses as dc
 import random
 import signal
-import sys
 import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Iterable, Iterator, Callable
-from concurrent.futures import Future
-from concurrent.futures import wait as wait_futures
+from concurrent.futures import Future, wait as wait_futures
 from contextlib import contextmanager, AbstractContextManager
-from math import inf
+from math import inf, isfinite
 from typing import Any, Protocol, Self, overload
 
-CHECK_INTERVAL = 0.1  # Seconds, wait time between cancellation checks
-
-DEADLINE_CHECK_INTERVAL = 0.01  # Seconds, how often to check for deadline expiry
+CHECK_INTERVAL = 0.1  # Seconds, wait time between cancellation check
 
 
 class Clock(Protocol):
@@ -29,10 +26,51 @@ class SystemClock(Clock):
         # See:
         #  - https://github.com/python-trio/trio/issues/33
         #  - https://github.com/python-trio/trio/issues/1586
+        # See also time.perf_counter() docs: "Changed in version 3.13: Use the same clock as time.monotonic()"
         return time.monotonic()
 
 
 _clock = SystemClock()
+
+
+class CancelScopeDeadlineTracker:
+    def __init__(self) -> None:
+        self._scopes: list[weakref.ref[EnteredScope]] = []
+        self._changed = threading.Condition()
+
+    def add_scope(self, scope: EnteredScope) -> None:
+        with self._changed:
+            self._scopes.append(weakref.ref(scope))
+            self._changed.notify_all()
+
+    def _cleanup(self) -> list[tuple[EnteredScope, float]]:
+        cleaned_scopes = []
+        workload = []
+
+        now = _clock.current_time()
+        for sr in self._scopes:
+            if (es := sr()) is not None and not es.scope.cancel_called:
+                cleaned_scopes.append(sr)
+                if isfinite(srd := es.scope.relative_deadline):
+                    workload.append((es, es.entered_at + srd - now))
+
+        self._scopes = cleaned_scopes
+        return workload
+
+    def run(self):
+        while True:
+            with self._changed:
+                workload = self._cleanup()
+                expired = [s for s, time_left in workload if time_left <= 0]
+                pending = [time_left for _, time_left in workload if time_left > 0]
+                for s in expired:
+                    s.scope.cancel()
+                self._changed.wait(timeout=min(pending) if pending else None)
+
+
+_deadline_tracker = CancelScopeDeadlineTracker()
+_deadline_tracker_thread = threading.Thread(target=_deadline_tracker.run, daemon=True)
+_deadline_tracker_thread.start()
 
 
 class EventView(Protocol):
@@ -66,10 +104,11 @@ def open_signal_receiver(*signals: int) -> Iterator[Iterable[int]]:
     def receiver():
         while True:
             try:
-                while True:
-                    yield received.popleft()
+                received_signal = received.popleft()
             except IndexError:
-                wait(CHECK_INTERVAL)
+                wait_for(lambda: len(received) > 0)
+                continue
+            yield received_signal
 
     try:
         for sig in signals:
@@ -78,29 +117,6 @@ def open_signal_receiver(*signals: int) -> Iterator[Iterable[int]]:
     finally:
         for sig in signals:
             signal.signal(sig, original_handlers[sig])
-
-
-# class CancelableEventView(Event):
-#     def __init__(self, source: Event) -> None:
-#         super().__init__()
-#         self._source = source
-#
-#     def set(self) -> None:
-#         self._source.set()
-#
-#     def is_set(self) -> bool:
-#         return self._source.is_set()
-#
-#     def wait(self, *, timeout: float | None = None) -> bool:
-#         duration = timeout if timeout is not None else inf
-#         start_time = _clock.current_time()
-#         while duration > 0:
-#             checkpoint()
-#             if self._source.wait(timeout=duration):
-#                 checkpoint()
-#                 return True  # Event was set
-#             duration -= _clock.current_time() - start_time
-#         return False
 
 
 class ReceiveChannel[T](Protocol):
@@ -219,7 +235,6 @@ class TaskCancelled(Exception):
         self.scope = scope
 
 
-@dc.dataclass(slots=True, unsafe_hash=True)  # Actually immutable
 class EnteredScope:
     scope: CancelScope
     entered_at: float
@@ -227,6 +242,7 @@ class EnteredScope:
     def __init__(self, scope: CancelScope) -> None:
         self.scope = scope
         self.entered_at = _clock.current_time()
+        _deadline_tracker.add_scope(self)
 
 
 @dc.dataclass(slots=True)
@@ -255,13 +271,10 @@ class CancelStack:
             return True
 
     def checkpoint(self) -> None:
-        now = _clock.current_time()
         for es in self._scopes:
-            if (es.entered_at + es.scope._relative_deadline) <= now:
-                es.scope.cancel()  # TODO Run a separate thread for it
             if es.scope.cancel_called:
                 raise TaskCancelled(es.scope)
-            if es.scope._shield:
+            if es.scope.shield:
                 break
 
     def wait(self, duration: float) -> None:
@@ -281,7 +294,7 @@ class CancelStack:
         while not predicate():
             with self._changed:
                 if self._changed.wait(timeout=CHECK_INTERVAL):
-                    checkpoint()  #
+                    checkpoint()
 
     def wait_til_canceled(self) -> None:
         checkpoint()
@@ -330,6 +343,14 @@ class CancelScope:
             self._current_stack.notify_changed()
 
     @property
+    def shield(self) -> bool:
+        return self._shield
+
+    @property
+    def relative_deadline(self) -> float:
+        return self._relative_deadline
+
+    @property
     def cancel_called(self) -> bool:
         """Whether cancel() was called or deadline elapsed."""
         return self._cancel_called
@@ -342,6 +363,10 @@ class CancelScope:
 def move_on_after(seconds: float, /, shield: bool = False) -> AbstractContextManager[CancelScope]:
     scope = CancelScope(relative_deadline=seconds, shield=shield)
     return CancelScope.activate(scope)
+
+
+def fail_after(seconds: float, /, shield: bool = False) -> AbstractContextManager[CancelScope]:
+    pass  # TODO Implement
 
 
 @contextmanager

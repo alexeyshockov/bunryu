@@ -7,16 +7,16 @@ import os
 import time
 from abc import ABC
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Iterator
 from contextlib import contextmanager
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from google.cloud import bigquery as bq
 from google.cloud.bigquery_storage_v1 import BigQueryReadClient
 from google.cloud.bigquery_storage_v1 import types as bq_storage
 
-from . import concurrent, config, flow
-from .concurrent import Event, EventView, SendChannel, ReceiveChannel, threadtools, CancelScope, Channel
+from . import concurrently, config, flow
+from .concurrently import SendChannel, ReceiveChannel, threadtools, CancelScope
 
 logger = logging.getLogger("bunryu")
 
@@ -42,35 +42,91 @@ def create_bq_storage_client() -> BigQueryReadClient:
     return BigQueryReadClient()
 
 
+class ExecutionView(Protocol):
+    @property
+    def shutting_down(self) -> bool: ...
+
+
 @dc.dataclass(slots=True)
-class Execution:
-    shutting_down: Event  # TODO EventView
-    completed: EventView
+class ThreadExecution:
+    _shutting_down: bool = False
+    _completed: bool = False
 
-    source: bq.QueryJob | None = None
-    """Prepare source table (from a query) step progress."""
-    transfer: TransferProgress | None = None
-    """Transfer step progress."""
+    _source_query: bq.QueryJob | None = None
+    """(Step 0, optional) Source table preparation (query job progress)."""
+    _progress: TransferProgress | None = None
+    """(Step 1) Transfer progress."""
 
+    @property
+    def source_query(self) -> bq.QueryJob | None:
+        return self._source_query
 
-def prepare_bq_source_table(execution: Execution, source_config: config.Source, /) -> bq.TableReference:
-    if isinstance(source_config, config.QuerySource):
-        logger.info("Preparing source table from the query...")  # TODO Maybe execution.logger?..
+    def prepare_source(self, source_config: config.Source, /) -> bq.TableReference:
+        assert not self._source_query
+
+        if isinstance(source_config, config.TableSource):
+            return source_config.table_ref
+
+        logger.info("Preparing source table from the query...")  # Maybe execution.logger?..
         bq_client = create_bq_client(source_config.project)
-        execution.source = query_job = bq_client.query(source_config.query)
+        # TODO Configurable job_id_prefix
+        # TODO Custom retry (cancelable)
+        self._source_query = query_job = bq_client.query(source_config.query)
+        concurrently.notify_all()
 
-        while not query_job.done():
-            concurrent.wait(WAIT_DEFAULT_DURATION)
+        concurrently.wait_for(lambda: query_job.done())
 
-        # Get the destination table for the query results.
-        #
         # All queries write to a destination table. If a destination table is not specified, BigQuery populates it
         # with a reference to a temporary table after the query completes.
         table_ref = query_job.destination
         assert table_ref
         return table_ref
-    else:
-        return source_config.table_ref
+
+    @property
+    def progress(self) -> TransferProgress | None:
+        return self._progress
+
+    @contextmanager
+    def start_transfer(
+        self,
+        bq_session: bq_storage.ReadSession,
+        handler_factory: Callable[[BqStreamProgressReporter], flow.HandlerManager[BqRow]],
+    ) -> Iterator[tuple[TransferProgress, threadtools.ThreadExecutor[BqReadStream]]]:
+        assert not self._progress, "transfer is already started"
+        progress_updater, progress_reader = threadtools.channel()
+        try:
+            with TransferProgress.create(bq_session, progress_reader) as progress:
+                self._progress = progress
+                concurrently.notify_all()
+
+                stream_processor = BqStreamProcessor(bq_session, handler_factory, progress_updater, self.view)
+                with threadtools.ThreadExecutor.create(stream_processor) as executor:
+                    yield progress, executor
+        finally:
+            self._completed = True
+            concurrently.notify_all()
+
+    @property
+    def shutting_down(self) -> bool:
+        return self._shutting_down
+
+    def set_shutting_down(self) -> None:
+        if not self._shutting_down:
+            self._shutting_down = True
+            concurrently.notify_all()
+
+    @property
+    def completed(self) -> bool:
+        return self._completed
+
+    @property
+    def view(self) -> ExecutionView:
+        return self
+
+
+@dc.dataclass(slots=True)
+class WorkerExecution:  # Draft for multiprocessing
+    pass
 
 
 def prepare_bq_storage_session(
@@ -234,7 +290,7 @@ class TransferProgress:
     def _move_timeline(self):
         snapshots_left = PROGRESS_SPAN_LENGTH
         while True:
-            concurrent.wait(PROGRESS_SNAPSHOT_INTERVAL)
+            concurrently.wait(PROGRESS_SNAPSHOT_INTERVAL)
             snapshot = TransferProgressSnapshot(
                 rows_written=self.rows_written,
                 rows_failed=self.rows_failed,
@@ -356,13 +412,17 @@ class BqStreamProcessor:
         self,
         bq_session: bq_storage.ReadSession,
         handler_factory: StreamHandlerFactory,
-        progress_events: Channel[StreamProgressEvent],
-        shutting_down: EventView,
+        progress_events: SendChannel[StreamProgressEvent],
+        exec_view: ExecutionView,
     ) -> None:
         self._bq_session = bq_session
         self._handler_factory = handler_factory
         self._progress = progress_events
-        self._shutting_down = shutting_down
+        self._exec = exec_view
+
+    # Each worker (process) must have its own instance
+    def __copy__(self):
+        return type(self)(self._bq_session, self._handler_factory, self._progress.clone(), self._exec)
 
     @contextmanager
     def __call__(self):
@@ -387,10 +447,10 @@ class BqStreamProcessor:
                         if rows_processed % 10 == 0:  # To avoid too many events
                             progress_events.put(RowsProcessed(bq_stream, rows_processed))
                             rows_processed = 0
-                        if self._shutting_down.is_set():
+                        if self._exec.shutting_down:
                             break
 
-        with (bq_storage_client := create_bq_storage_client()), self._progress.open_sender() as progress_events:
+        with (bq_storage_client := create_bq_storage_client()), self._progress as progress_events:
             yield process
 
 

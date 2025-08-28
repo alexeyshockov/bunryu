@@ -1,8 +1,8 @@
 import logging
 from importlib.metadata import PackageNotFoundError, version
 
-from . import concurrent
-from .concurrent import threadtools
+from . import concurrently
+from .concurrently import threadtools
 
 try:
     __version__ = version("bunryu")

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Collection
 from pathlib import Path
 from typing import Any
 
 import yaml
 from google.cloud.bigquery import TableReference
 from jinja2 import Environment, nodes
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 type Source = TableSource | QuerySource
 
@@ -29,7 +29,7 @@ class QuerySource(BaseModel):
     project: str
     query: str
 
-    select_columns: Sequence[str] = Field(default_factory=list)
+    select_columns: Sequence[str] = ()
     max_read_streams: int | None = None
 
 
@@ -39,35 +39,30 @@ TEMPLATE_ENV = Environment(  # noqa: S701
 )
 
 
-def render_config(config_node, /, **context) -> Any:
+def render_config(path, config_node, /, context, exclude: Collection[str]) -> Any:
     """Render every string config field (e.g. query) with the given inputs."""
+    if path in exclude:
+        return config_node
     match config_node:
         case dict():
-            return {key: render_config(value, **context) for key, value in config_node.items()}
+            return {k: render_config(f"{path}.{k}", v, context, exclude) for k, v in config_node.items()}
         case list() | set() | tuple():
-            return type(config_node)(render_config(item, **context) for item in config_node)
+            return type(config_node)(render_config(f"{path}[]", item, context, exclude) for item in config_node)
         case str():
             return TEMPLATE_ENV.from_string(config_node).render(context)
     return config_node
 
 
-def read_config_inputs_schema(file_path: Path | str) -> dict[str, Any]:
-    """Read user inputs schema {input_name: default_value} for the transfer config."""
-    file_content = Path(file_path).read_text()
-    config = yaml.safe_load(file_content)
-    return config.get("inputs", {})
-
-
-def read_config(file_path: Path | str, **context: Any) -> dict[str, Any]:
-    file_content = Path(file_path).read_text()
-    config = yaml.safe_load(file_content)
-    if "inputs" in config:
-        if context:
-            # FIXME Just pass config as context... Merged
-            config = render_config(config, **context)
-    else:
-        assert not context
-    return config
+def read_config(files: Iterable[Path]) -> dict[str, Any]:
+    configs = []
+    for file_path in files:
+        file_content = Path(file_path).read_text()
+        config = yaml.safe_load(file_content)
+        configs.append(config)
+    merged_config: dict[str, Any] = {}
+    for config in configs:
+        merged_config.update(config)
+    return merged_config
 
 
 def parse_attrs(template: str) -> Iterable[tuple[str, ...]]:
