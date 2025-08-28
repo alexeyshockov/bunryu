@@ -7,7 +7,7 @@ import os
 import time
 from abc import ABC
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal, Protocol
 
@@ -16,7 +16,7 @@ from google.cloud.bigquery_storage_v1 import BigQueryReadClient
 from google.cloud.bigquery_storage_v1 import types as bq_storage
 
 from . import concurrently, config, flow
-from .concurrently import SendChannel, ReceiveChannel, threadtools, CancelScope
+from .concurrently import CancelScope, ReceiveChannel, SendChannel, threadtools
 
 logger = logging.getLogger("bunryu")
 

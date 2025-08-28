@@ -10,10 +10,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from typing import Any, Self
 
+from ..flow import Handler, HandlerManager
 from . import _base
-from ._base import CHECK_INTERVAL, ensure_tasks_completion, checkpoint
-from ._base import CancelScope, FutureView, ClosedResourceError, EndOfChannel
-from ..flow import HandlerManager, Handler
+from ._base import (
+    CHECK_INTERVAL,
+    CancelScope,
+    ClosedResourceError,
+    EndOfChannel,
+    FutureView,
+    checkpoint,
+    ensure_tasks_completion,
+)
 
 __all__ = [
     "CREATE_NEW_SCOPE",
@@ -76,7 +83,7 @@ def _to_thread[**P, R](
             return task, task_scope
 
         def run_target(task_scope: CancelScope | None, *args: P.args, **kwargs: P.kwargs) -> R:
-            with (CancelScope.activate(task_scope) if task_scope else nullcontext()):
+            with CancelScope.activate(task_scope) if task_scope else nullcontext():
                 checkpoint()
                 return target(*args, **kwargs)
 

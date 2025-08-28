@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Mapping, Iterable, Collection
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from .config import Source, read_config, render_config, parse_attrs, TEMPLATE_ENV
+from .config import TEMPLATE_ENV, Source, parse_attrs, read_config, render_config
 
 type Destination = StaticDestination | DynamicDestination
 
@@ -73,6 +73,6 @@ class DynamicDestination(BaseDestination):
 
 def read_transfer_config(files: Iterable[Path | str]) -> DynamoTransfer:
     raw_config = read_config(Path(f) for f in files)
-    assert not "row" in raw_config, "top-level 'row' key is reserved for source per-row context"
+    assert "row" not in raw_config, "top-level 'row' key is reserved for source per-row context"
     config = render_config("", raw_config["transfer"], context=raw_config, exclude=[".destination.tables"])
     return DynamoTransfer(**{"context": raw_config, **config})

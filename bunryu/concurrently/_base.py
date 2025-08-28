@@ -8,9 +8,10 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Iterable, Iterator, Callable
-from concurrent.futures import Future, wait as wait_futures
-from contextlib import contextmanager, AbstractContextManager
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_futures
+from contextlib import AbstractContextManager, contextmanager
 from math import inf, isfinite
 from typing import Any, Protocol, Self, overload
 
@@ -98,6 +99,7 @@ class FutureView[T](Protocol):
 def open_signal_receiver(*signals: int) -> Iterator[Iterable[int]]:
     received = deque()
     original_handlers = {}
+
     def handler(signum, frame):
         received.append(signum)
 
@@ -226,7 +228,6 @@ def wait_forever() -> None:
 def notify_all() -> None:
     if cs := _cancel_scopes.get():
         cs.notify_changed()
-
 
 
 class TaskCancelled(Exception):

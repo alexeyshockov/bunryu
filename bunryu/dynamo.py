@@ -18,17 +18,17 @@ from botocore.exceptions import ClientError
 from google.cloud import bigquery as bq
 from tenacity import Retrying, retry_if_exception, stop_after_delay, wait_exponential_jitter
 
-from . import dynamo_config, flow, concurrently, threadtools
+from . import concurrently, dynamo_config, flow, threadtools
 from .app import (
     PROGRESS_SPAN_LENGTH,
     WAIT_DEFAULT_DURATION,
     BqReadStream,
     BqRow,
-    ThreadExecution,
     BqStreamProgressReporter,
+    ThreadExecution,
     TransferProgress,
     create_bq_client,
-    prepare_bq_storage_session, BqStreamProcessor,
+    prepare_bq_storage_session,
 )
 from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
 
@@ -70,7 +70,7 @@ AWS_CONNECTION_PARAMS = Config(
     retries={  # type: ignore
         "max_attempts": 0,  # We will retry manually, with exponential backoff
         "mode": "standard",
-    }
+    },
 )
 
 _serializer = TypeSerializer()
@@ -116,9 +116,7 @@ class DynamoClient:
 
     # See https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_BatchWriteItem.html
     def _write_batch(self, items: Mapping[str, Collection]) -> Mapping[str, Collection]:
-        response = self._boto_client.batch_write_item(
-            RequestItems=items
-        )
+        response = self._boto_client.batch_write_item(RequestItems=items)
         return response.get("UnprocessedItems", {})
 
     def write_batch(self, items: Mapping[str, Collection]) -> None:

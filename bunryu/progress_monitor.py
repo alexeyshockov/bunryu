@@ -1,6 +1,5 @@
 import logging
 import signal
-import time
 
 from rich.console import RenderableType
 from rich.layout import Layout
