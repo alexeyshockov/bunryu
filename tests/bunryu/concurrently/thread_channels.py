@@ -1,15 +1,15 @@
 import threading
 import time
 import pytest
-from bunryu.concurrently._thread import Channel
+
+from bunryu.concurrently import SendChannel
+from bunryu.concurrently.threadtools import channel
 from bunryu.concurrently._base import ClosedResourceError, EndOfChannel
 
 
 def test_basic_send_receive():
     """Test basic send and receive operations."""
-    channel = Channel[int]()
-    sender = channel.open_sender()
-    receiver = channel.open_receiver()
+    sender, receiver = channel()
     
     # Send and receive a single item
     sender.put(42)
@@ -28,21 +28,22 @@ def test_basic_send_receive():
 
 def test_multiple_senders_single_receiver():
     """Test multiple senders with a single receiver."""
-    channel = Channel[str]()
-    receiver = channel.open_receiver()
+    sender, receiver = channel()
     results = []
-    
-    def send_messages(sender_id: int):
-        sender = channel.open_sender()
+    num_senders = 3
+    num_messages_per_sender = 4
+    senders = [sender] + [sender.clone() for _ in range(num_senders - 1)]
+
+    def send_messages(thread_sender: SendChannel[str], sender_id: int):
         for i in range(3):
-            sender.put(f"sender{sender_id}-msg{i}")
+            thread_sender.put(f"sender{sender_id}-msg{i}")
             time.sleep(0.01)  # Small delay to mix messages
         sender.close()
-    
+
     # Start multiple sender threads
     threads = []
-    for i in range(3):
-        t = threading.Thread(target=send_messages, args=(i,))
+    for i, ts in enumerate(senders):
+        t = threading.Thread(target=send_messages, args=(ts, i))
         t.start()
         threads.append(t)
     
@@ -60,11 +61,11 @@ def test_multiple_senders_single_receiver():
     receiver.close()
     
     # Should have received all messages
-    assert len(results) == 9
+    assert len(results) == num_senders * num_messages_per_sender
     # Check that we got messages from all senders
-    for i in range(3):
+    for i in range(num_senders):
         sender_msgs = [msg for msg in results if msg.startswith(f"sender{i}")]
-        assert len(sender_msgs) == 3
+        assert len(sender_msgs) == num_messages_per_sender
 
 
 def test_single_sender_multiple_receivers():

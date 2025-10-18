@@ -1,0 +1,61 @@
+name: bunryu
+volumes:
+  postgres:
+    driver: local
+  localstack:
+    driver: local
+services:
+  # No ARM64 version available...
+#  bigquery-emulator:
+#    container_name: bq
+#    image: ghcr.io/goccy/bigquery-emulator:0.6
+#    ports:
+#      - "0.0.0.0:9050:9050"
+#    volumes:
+#      - ./fixtures/bq:/work
+#    working_dir: /work
+#    command: |
+#      --project=gcp-test --data-from-yaml=/work/data.yaml
+  localstack:  # DynamoDB
+    container_name: dynamo
+    # https://docs.localstack.cloud/getting-started/installation/#docker-compose
+    image: localstack/localstack:4
+    ports:
+      - "0.0.0.0:4566:4566"           # LocalStack Gateway
+      - "0.0.0.0:4510-4559:4510-4559" # External services port range
+    environment:
+      # LocalStack configuration: https://docs.localstack.cloud/references/configuration/
+      - DEBUG=${DEBUG:-0}
+      - SERVICES=dynamodb
+    volumes:
+      # Local volume
+      - localstack:/var/lib/localstack
+      # Fixtures, see https://docs.localstack.cloud/references/init-hooks/
+      - ./fixtures/localstack/init/ready.d:/etc/localstack/init/ready.d
+  postgres:
+    container_name: postgres
+#    image: postgres:17
+    image: pgvector/pgvector:pg17-trixie
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=bq_transfers
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./fixtures/postgres:/docker-entrypoint-initdb.d
+  # https://learn.microsoft.com/en-us/dotnet/aspire/fundamentals/dashboard/standalone
+  # https://hub.docker.com/r/microsoft/dotnet-aspire-dashboard
+  aspire:
+    container_name: otel-dashboard
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:9.3
+    ports:
+      - "18888:18888" # HTTP
+      - "18889:18889" # OTEL collector GRPC
+      - "18890:18890" # OTEL collector HTTP
+    environment:
+      - DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS=true
+      # This setting is a shortcut to configuring Dashboard:Frontend:AuthMode and Dashboard:Otlp:AuthMode to Unsecured
+#      - Dashboard__Otlp__AuthMode=Unsecured
+      - ASPIRE_ALLOW_UNSECURED_TRANSPORT=true

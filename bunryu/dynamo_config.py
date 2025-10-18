@@ -24,10 +24,6 @@ class DynamoTransfer(BaseModel):
     "Start processing the next stream if throttling is below the threshold (during the stabilisation window)"
     executor_type: Literal["thread", "worker_thread"] = "thread"
 
-    # @property
-    # def executor_factory(self) -> type[ThreadExecutor]:  # type[ThreadExecutor | WorkerThreadExecutor]
-    #     return ThreadExecutor
-
     def table_for(self, row: Mapping[str, Any]) -> str:
         match self.destination:
             case StaticDestination(table=table):
@@ -37,10 +33,10 @@ class DynamoTransfer(BaseModel):
 
     def source_variation_columns(self) -> Collection[str]:
         match self.destination:
-            case StaticDestination(table=table):
+            case StaticDestination():
                 return ()
             case DynamicDestination(tables=tables):
-                tpl_vars = dict(itertools.groupby(parse_attrs(self.destination.tables), key=lambda x: x[0]))
+                tpl_vars = dict(itertools.groupby(parse_attrs(tables), key=lambda x: x[0]))
                 return [v[0] for v in tpl_vars.get("row", ())]
 
 

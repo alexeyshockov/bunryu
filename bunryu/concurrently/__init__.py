@@ -1,8 +1,6 @@
 from ._base import (
     CHECK_INTERVAL,
     CancelScope,
-    Event,
-    EventView,
     FutureView,
     ReceiveChannel,
     SendChannel,

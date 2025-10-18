@@ -10,7 +10,6 @@ dependencies = [
     "pyyaml ~=6.0",
     "jinja2 ~=3.1",
     "setproctitle",  # To have descriptive (worker) process names
-
     "click ~=8.2",
     "rich ~=14.1",
     "rich-click ~=1.8",
@@ -27,28 +26,33 @@ source = "vcs"
 [project.scripts]
 bq2dynamo = "bunryu.dynamo:cli"
 bq2postgres = "bunryu.postgres:cli"
-bq2bq = "bunryu.bigquery:cli"
 
 [project.optional-dependencies]
 dynamo = [
     "boto3 ~=1.38",
     "tenacity >=8.2,<10.0",
 ]
-#postgres = [
-#    "psycopg[pool] ~=3.1",
-#    "pyarrow >=20.0", # ADBC
+postgres = [
+    "pyarrow >=20.0",
+    "adbc-driver-postgresql ~=1.7.0",
+#    "psycopg[pool] ~=3.2",  # Query builder
 #    "pgvector",
-#]
+]
+aws = [
+    "boto3 ~=1.38",  # SSM Parameter Store
+]
+gcp = [
+    "google-cloud-secret-manager ~=2.16",  # Secret Manager
+]
 
 [dependency-groups]
 dev = [
     "icecream",
-    "boto3-stubs-lite[dynamodb]",
+    "boto3-stubs-lite[dynamodb,ssm]",
 ]
 app = [ # Standalone app, TUI
     "python-dotenv ~=1.0",
-    "structlog ~=25.0",
-    "structlog-extras @ https://github.com/alexeyshockov/structlog-extras/archive/main.zip",
+    "python-json-logger ~=4.0",
 ]
 tests = [
     "pytest ~=8.1",
@@ -60,9 +64,9 @@ unit-tests = [
     "pytest-cov ~=6.0",
     "coverage[toml] ~=7.6",
 ]
-#integration-tests = [
-#    "testcontainers[google,localstack] ~=4.10",
-#]
+integration-tests = [
+    "testcontainers[google,localstack] ~=4.10",
+]
 
 [tool.pyright]
 include = ["bunryu"]

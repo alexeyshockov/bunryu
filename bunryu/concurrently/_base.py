@@ -361,13 +361,18 @@ class CancelScope:
         return self._cancelled_caught
 
 
-def move_on_after(seconds: float, /, shield: bool = False) -> AbstractContextManager[CancelScope]:
-    scope = CancelScope(relative_deadline=seconds, shield=shield)
-    return CancelScope.activate(scope)
+@contextmanager
+def move_on_after(seconds: float, /, shield: bool = False) -> Iterator[CancelScope]:
+    with CancelScope.activate(CancelScope(relative_deadline=seconds, shield=shield)) as scope:
+        try:
+            yield scope
+        except TaskCancelled:
+            pass
 
 
 def fail_after(seconds: float, /, shield: bool = False) -> AbstractContextManager[CancelScope]:
-    pass  # TODO Implement
+    scope = CancelScope(relative_deadline=seconds, shield=shield)
+    return CancelScope.activate(scope)
 
 
 @contextmanager

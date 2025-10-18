@@ -13,8 +13,10 @@ type HandlerDecorator[T2, T] = Callable[[HandlerManager[T2]], HandlerManager[T]]
 type _HandlerMiddleware[T2, T] = Callable[[Handler[T2]], HandlerManager[T]]
 type HandlerMiddleware[T2, T] = Callable[[Handler[T2]], HandlerManager[T] | Generator[Handler[T], None, None]]
 
+__all__ = ["Handler", "HandlerManager", "handler_manager", "handler_middleware", "map", "flatten", "buffer"]
 
-@dc.dataclass(frozen=True)
+
+@dc.dataclass(frozen=True, slots=True)
 class HandlerPipeline[T2, T]:  # HandlerDecorator[T2, T]:
     middlewares: Sequence[_HandlerMiddleware[Any, Any]]
 
@@ -50,6 +52,7 @@ class HandlerPipeline[T2, T]:  # HandlerDecorator[T2, T]:
         return HandlerPipeline([*np.middlewares, *self.middlewares])  # Chain the pipelines
 
 
+# Basically an alias of contextmanager decorator, but with more specific type hints
 def handler_manager[**P, T](target: Callable[P, Generator[Handler[T]]], /) -> Callable[P, HandlerManager[T]]:
     assert inspect.isgeneratorfunction(target)
     hm = contextmanager(target)
@@ -58,6 +61,10 @@ def handler_manager[**P, T](target: Callable[P, Generator[Handler[T]]], /) -> Ca
         return hm(*args, **kwargs)
 
     return decorator
+
+
+def handler[T](target: Callable[[T], None], /) -> Callable[[], HandlerManager[T]]:
+    return lambda: nullcontext(target)
 
 
 def _handler_middleware[T2, T](m: HandlerMiddleware[T2, T], /) -> _HandlerMiddleware[T2, T]:

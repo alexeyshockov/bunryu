@@ -5,7 +5,6 @@ import itertools
 import logging
 import statistics
 import sys
-import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -28,8 +27,7 @@ from .app import (
     ThreadExecution,
     TransferProgress,
     create_bq_client,
-    prepare_bq_storage_session,
-)
+    prepare_bq_storage_session, BqReadStreamData, )
 from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
 
 try:
@@ -38,6 +36,8 @@ except ImportError:
     type CoreDynamoDBClient = Any
 
 type Row = Mapping[str, Any]
+
+type RowHandlerFactory = Callable[[DynamoClient], flow.HandlerManager[BqRow]]
 
 CHECK_INTERVAL = WAIT_DEFAULT_DURATION  # Seconds, how often to check the progress, to proceed with the next stream
 
@@ -54,7 +54,6 @@ THROTTLING_ERRORS = [
 ]
 
 # TODO Simply skip (log) these errors, do not fail the whole stream (whole transfer)
-# TODO Configurable...
 # https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Programming.Errors.html
 # https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
 LOGIC_ERRORS = [
@@ -231,83 +230,98 @@ class StreamsLimiter:  # Inspired by CapacityLimiter in Trio/AnyIO
 def run(
     execution: ThreadExecution,
     config: dynamo_config.DynamoTransfer,
-    handler_factory: Callable[[BqStreamProgressReporter], flow.HandlerManager[BqRow]],
+    row_handler_f: RowHandlerFactory,
 ) -> None:
     table_ref = execution.prepare_source(config.source)
 
     _ensure_dest_tables(table_ref, config)
     bq_session = prepare_bq_storage_session(table_ref, config.source)
 
-    with execution.start_transfer(bq_session, handler_factory) as (progress, executor):
+    stream_handler_f = StreamHandlerFactory(row_handler_f)
+
+    with execution.start_transfer(bq_session, stream_handler_f) as (progress, executor):
         processing_limiter = StreamsLimiter(config, progress)
         for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
-            executor.start(BqReadStream(bq_stream))
+            executor.start(BqReadStream.create(bq_stream))
 
 
 # Must be picklable, for multiprocessing (one instance per worker process)
-class DefaultHandlerFactory:
+class DefaultRowHandlerFactory:
     def __init__(self, config: dynamo_config.DynamoTransfer):
         self._config = config
-        self._client_lock = threading.Lock()
-        self._boto_client: CoreDynamoDBClient | None = None
 
-    def __getstate__(self):
-        state = self.__dict__.copy()
-        state["_client_lock"] = None
-        state["_boto_client"] = None
-        return state
-
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        self._client_lock = threading.Lock()
-        self._boto_client = None
-
-    def __call__(self, progress: BqStreamProgressReporter) -> flow.HandlerManager[BqRow]:
-        with self._client_lock:  # To create it only once, for all the parallel streams in this process
-            if self._boto_client is None:
-                self._boto_client = create_boto_client()
-        assert self._boto_client
-
-        dynamo_client = DynamoClient(self._boto_client, progress)
-
-        @flow.handler_manager
-        def write_rows():
-            # TODO WriteFailed & WriteSuccess events...
-            def _write(payload: Collection[Row] | Row) -> None:
-                rows = cast(Collection[Row], [payload] if isinstance(payload, Mapping) else payload)
-                assert len(rows) > 0
-                requests = {}
-                for row in rows:
-                    table_arn = self._config.table_for(row)
-                    requests.setdefault(table_arn, []).append({"PutRequest": {"Item": row}})
-                dynamo_client.write_batch(requests)
-
-            yield _write
+    # Once per BigQuery read stream
+    def __call__(self, dynamo_client: DynamoClient) -> flow.HandlerManager[BqRow]:
+        # TODO WriteFailed & WriteSuccess events...
+        @flow.handler
+        def write_rows(payload: Collection[Row] | Row) -> None:
+            rows = cast(Collection[Row], [payload] if isinstance(payload, Mapping) else payload)
+            assert len(rows) > 0
+            requests = {}
+            for row in rows:
+                table_arn = self._config.table_for(row)
+                requests.setdefault(table_arn, []).append({"PutRequest": {"Item": row}})
+            dynamo_client.write_batch(requests)
 
         # TODO Handle errors (wrapper)
         return flow.map(to_dynamo) >> flow.buffer(self._config.destination.put_max_batch_size) >> write_rows()
 
 
-@click.command()
-@click.option("--interactive/--non-interactive", default=sys.stdout.isatty())
-@click.argument("transfer_configs", nargs=-1, type=click.Path(exists=True, dir_okay=False))
-def cli(interactive: bool, configs: Iterable[Path | str]):
-    logging.basicConfig(level=logging.INFO)
-    logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
+# Must be picklable, for multiprocessing (one instance per worker process)
+class StreamHandlerFactory:
+    def __init__(self, row_handler_f: RowHandlerFactory):
+        self._row_handler_f = row_handler_f
 
+    # Once per worker process
+    @flow.handler_manager
+    def __call__(self):
+
+        def handle_rows(stream_data: BqReadStreamData) -> None:
+            dynamo_client = DynamoClient(boto_client, stream_data.progress_reporter)
+            with self._row_handler_f(dynamo_client) as row_handler:
+                for row in stream_data:
+                    row_handler(row)
+
+        boto_client = create_boto_client()
+        yield handle_rows
+        boto_client.close()
+
+
+@click.command()
+@click.option("--interactive/--non-interactive",
+              default=sys.stdout.isatty())
+@click.option("--log-format",
+              default="plain",
+              type=click.Choice(["plain", "rich", "json"]))
+@click.option("--log-level",
+              default="INFO",
+              type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]))
+@click.argument("transfer_configs",
+                nargs=-1,
+                type=click.Path(exists=True, dir_okay=False))
+def cli(
+    interactive: bool,
+    log_format: str,
+    log_level: str,
+    configs: Iterable[Path | str],
+) -> None:
     if not configs:
         raise click.UsageError("At least one transfer config file must be specified")
+
     transfer_config = dynamo_config.read_transfer_config(configs)
 
-    # FIXME Just load the type... Or simply pass it as a string? No, load it here, to avoid import issues in workers
-    # handler_factory = handler_factory or DefaultHandlerFactory(transfer_config.destination)
-    handler_factory = DefaultHandlerFactory(transfer_config)
+    # TODO Configurable pipeline
+    row_handler_f = DefaultRowHandlerFactory(transfer_config)
 
-    progress_monitor = RichProgressMonitor() if interactive else LoggingProgressMonitor(logger)
+    progress_monitor = RichProgressMonitor() if interactive else LoggingProgressMonitor(log_format, logger)
+    # exec_factory = WorkerThreadExecution if transfer_config.executor_type == "worker_thread" else ThreadExecution
+    exec_factory = ThreadExecution
 
+    progress_monitor.setup_logging(log_level)
+    logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
     with threadtools.task_group() as tg:
-        execution = Execution()
-        tg.start_soon(run, execution, transfer_config, handler_factory)
+        execution = exec_factory()
+        tg.start_soon(run, execution, transfer_config, row_handler_f)
         progress_monitor.observe(execution)
         tg.scope.cancel()
 

@@ -1,0 +1,14 @@
+MERGE INTO {{ dest_schema }}.{{ dest_table }} AS t
+USING {{ stg_table }} AS s
+    ON
+    {%- for col in pk_columns -%}
+        t.{{ col }} = s.{{ col }} {{ "AND" if loop.nextitem is defined }}
+    {%- endfor -%}
+WHEN MATCHED THEN
+    UPDATE SET
+    {%- for col in other_columns -%}
+        {{ col }} = s.{{ col }}{{ "," if loop.nextitem is defined }}
+    {%- endfor -%}
+WHEN NOT MATCHED THEN
+    INSERT ({{ all_columns | join(', ') }})
+    VALUES ({{ all_columns | map('format', 's.{}') | join(', ') }})
