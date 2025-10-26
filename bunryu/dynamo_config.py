@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -67,7 +67,7 @@ class DynamicDestination(BaseDestination):
     """Table name or table ARN"""
 
 
-def read_transfer_config(files: Iterable[Path | str]) -> DynamoTransfer:
+def read_transfer_config(*files: Path | str) -> DynamoTransfer:
     raw_config = read_config(Path(f) for f in files)
     assert "row" not in raw_config, "top-level 'row' key is reserved for source per-row context"
     config = render_config("", raw_config["transfer"], context=raw_config, exclude=[".destination.tables"])

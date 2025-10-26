@@ -128,11 +128,13 @@ select = [
 ]
 
 ignore = [
+    "C408",  # Unnecessary `dict()` call (rewrite as a literal)
     "RUF022",  # `__all__` is not sorted
     "PERF203",  # Enforced for Python versions prior to 3.11, which introduced "zero-cost" exception handling
 #    "TID252",  # Prefer absolute imports over relative imports from parent modules
     "S101",  # Use of `assert` detected
     "SIM105",  # Use `contextlib.suppress(GeneratorExit)` instead of `try`-`except`-`pass`
+    "SIM117",  # Use a single `with` statement with multiple contexts instead of nested `with` statements
     # Too many false positives
     "TRY003",  # Avoid specifying long messages outside the exception class
     "TRY400",  # Use `logging.exception` instead of `logging.error`

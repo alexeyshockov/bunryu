@@ -7,14 +7,14 @@ import time
 from abc import ABC
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from math import inf
 from typing import Any, Literal, Protocol
 
 from google.cloud import bigquery as bq
 from google.cloud.bigquery_storage_v1 import BigQueryReadClient
 from google.cloud.bigquery_storage_v1 import types as bq_storage
-from google.cloud.bigquery_storage_v1.reader import ReadRowsIterable
+from google.cloud.bigquery_storage_v1.reader import ReadRowsIterable, ReadRowsPage
 
 from . import concurrently, config, flow
 from .concurrently import CancelScope, ReceiveChannel, SendChannel, threadtools
@@ -45,12 +45,12 @@ def create_bq_storage_client() -> BigQueryReadClient:
     return BigQueryReadClient()
 
 
-class ExecutionView(Protocol):
+class ExecutionView(Protocol):  # TODO Rename to ExecutionManager?..
     @property
     def shutting_down(self) -> bool: ...
 
 
-class ThreadExecution:
+class ThreadExecution(AbstractContextManager):
     _shutting_down: bool = False
     _completed: bool = False
 
@@ -58,6 +58,11 @@ class ThreadExecution:
     """(Step 0, optional) Source table preparation (query job progress)."""
     _progress: TransferProgress | None = None
     """(Step 1) Transfer progress."""
+
+    # TODO Make all __exit__ definitions the same
+    def __exit__(self, exc_type, exc_value, traceback):
+        self._completed = True
+        concurrently.notify_all()
 
     def __init__(self) -> None:
         pass
@@ -99,26 +104,37 @@ class ThreadExecution:
     ) -> Iterator[tuple[TransferProgress, threadtools.ThreadExecutor[BqReadStream]]]:
         assert not self._progress, "transfer is already started"
         progress_updater, progress_reader = threadtools.channel()
-        try:
-            with TransferProgress.create(bq_session, progress_reader) as progress:
-                self._progress = progress
-                concurrently.notify_all()
-
-                stream_processor = BqStreamProcessor(bq_session, stream_handler_f, progress_updater, self.view)
-                with threadtools.ThreadExecutor.create(stream_processor) as executor:
-                    yield progress, executor
-        finally:
-            self._completed = True
+        with TransferProgress.create(bq_session, progress_reader) as progress:
+            self._progress = progress
             concurrently.notify_all()
+            stream_processor = BqStreamProcessor(bq_session, stream_handler_f, progress_updater, self.view)
+            with threadtools.ThreadExecutor.create(stream_processor) as executor:
+                yield progress, executor
+        concurrently.notify_all()
 
     @property
     def shutting_down(self) -> bool:
         return self._shutting_down
 
     def set_shutting_down(self) -> None:
+        """User cancellation."""
         if not self._shutting_down:
             self._shutting_down = True
             concurrently.notify_all()
+
+    @property
+    def status(self) -> str:
+        if self._completed:
+            return "Canceled" if self._shutting_down else "Completed"
+        if self._shutting_down:
+            return "Shutting down"
+        if self._progress:
+            if self._progress.completed:
+                return "Finalizing transfer"
+            return "Transferring data"
+        if self._source_query:
+            return "Preparing source data"
+        return "Initializing"
 
     @property
     def completed(self) -> bool:
@@ -135,8 +151,10 @@ class WorkerThreadExecution:  # Draft for multiprocessing
 
 
 def prepare_bq_storage_session(
-    source_table: bq.TableReference, source_config: config.Source, /,
-    data_format: bq_storage.DataFormat = bq_storage.DataFormat.AVRO
+    source_table: bq.TableReference,
+    source_config: config.Source,
+    /,
+    data_format: bq_storage.DataFormat = bq_storage.DataFormat.AVRO,
 ) -> bq_storage.ReadSession:
     bq_storage_client = create_bq_storage_client()
     bq_read_req = bq_storage.ReadSession()
@@ -144,7 +162,7 @@ def prepare_bq_storage_session(
     bq_read_req.data_format = data_format
     bq_read_req.read_options.selected_fields = list(source_config.select_columns)
     bq_session = bq_storage_client.create_read_session(
-        parent=source_config.project,
+        parent=f"projects/{source_config.project}",
         read_session=bq_read_req,
         max_stream_count=source_config.max_read_streams,
     )
@@ -177,6 +195,8 @@ class TransferProgressSpan:
 
 StreamState = Literal["SCHEDULED", "PROCESSING", "PAUSED", "COMPLETED"]
 
+ACTIVE_STATES: set[StreamState] = {"PROCESSING", "PAUSED"}
+
 
 @dc.dataclass(slots=True)
 class StreamProgress:
@@ -196,7 +216,7 @@ class StreamProgress:
 
     @property
     def is_active(self) -> bool:
-        return self.state in ("PROCESSING", "PAUSED")
+        return self.state in ACTIVE_STATES
 
     @property
     def processing_duration(self) -> float:
@@ -311,6 +331,14 @@ class TransferProgress:
                 self._last_spans.appendleft(TransferProgressSpan())
 
     @property
+    def num_active_streams(self):
+        return sum(1 for s in self.streams if s.state in ACTIVE_STATES)
+
+    @property
+    def completed(self) -> bool:
+        return all(s.state == "COMPLETED" for s in self.streams)
+
+    @property
     def current_span(self) -> TransferProgressSpan:
         return self._last_spans[0]
 
@@ -328,6 +356,8 @@ class TransferProgress:
 
     @property
     def speed(self) -> float:  # Transfer speed, rows/sec.
+        if self.completed:
+            return 0.0
         started_at = 0
         rows_processed = 0
         for span in self._last_spans:  # From newest to oldest
@@ -420,12 +450,12 @@ class BqStreamProcessor:
     ) -> None:
         self._bq_session = bq_session
         self._stream_handler_f = stream_handler_f
-        self._progress = progress_events
+        self._progress_events = progress_events
         self._exec = exec_view
 
     # Each worker (process) must have its own instance
     def __copy__(self):
-        return type(self)(self._bq_session, self._stream_handler_f, self._progress.clone(), self._exec)
+        return type(self)(self._bq_session, self._stream_handler_f, self._progress_events.clone(), self._exec)
 
     @flow.handler_manager
     def __call__(self):
@@ -455,9 +485,11 @@ class BqStreamProcessor:
 
                 stream_handler(stream_data)
 
-        with ((bq_storage_client := create_bq_storage_client()),
-              self._progress as progress_events,
-              self._stream_handler_f() as stream_handler):
+        with (
+            (bq_storage_client := create_bq_storage_client()),
+            self._progress_events as progress_events,
+            self._stream_handler_f() as stream_handler,
+        ):
             yield process
 
 
@@ -503,5 +535,8 @@ class BqReadStreamData:
             if self._exec.shutting_down:
                 break
 
-    def to_arrow(self):
-        return self.source.to_arrow()
+    @property
+    def pages(self) -> Iterator[ReadRowsPage]:
+        for page in self.source.pages:
+            self._progress_events.put(RowsProcessed(self.stream, page.num_items))
+            yield page

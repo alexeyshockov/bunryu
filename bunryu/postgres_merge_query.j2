@@ -1,14 +1,21 @@
 MERGE INTO {{ dest_schema }}.{{ dest_table }} AS t
 USING {{ stg_table }} AS s
     ON
+    {% set pipe = joiner(" AND ") %}
     {%- for col in pk_columns -%}
-        t.{{ col }} = s.{{ col }} {{ "AND" if loop.nextitem is defined }}
-    {%- endfor -%}
+        {{ pipe() }}t.{{ col }} = s.{{ col }}
+    {%- endfor %}
 WHEN MATCHED THEN
     UPDATE SET
+    {% set pipe = joiner(", ") %}
     {%- for col in other_columns -%}
-        {{ col }} = s.{{ col }}{{ "," if loop.nextitem is defined }}
-    {%- endfor -%}
+        {{ pipe() }}{{ col }} = s.{{ col }}
+    {%- endfor %}
 WHEN NOT MATCHED THEN
     INSERT ({{ all_columns | join(', ') }})
-    VALUES ({{ all_columns | map('format', 's.{}') | join(', ') }})
+    VALUES (
+        {% set pipe = joiner(", ") %}
+        {%- for col in all_columns -%}
+            {{ pipe() }}s.{{ col }}
+        {%- endfor %}
+    )

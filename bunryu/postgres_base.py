@@ -1,13 +1,14 @@
 import logging
 from collections import deque
-from collections.abc import Iterator, Callable
-from contextlib import contextmanager, AbstractContextManager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from typing import Protocol
 
 import adbc_driver_postgresql.dbapi
+import pyarrow as pa
 from adbc_driver_manager.dbapi import Connection as PgConnection
 
-from .app import StreamHandlerFactory
+from .app import BqReadStreamData, StreamHandlerFactory
 
 logger = logging.getLogger("bunryu.postgres")
 
@@ -54,5 +55,28 @@ class ConnectionPool:
 
 class IngestStrategy(Protocol):
     @contextmanager
-    def run(self) -> Iterator[StreamHandlerFactory]:
-        ...
+    def run(self) -> Iterator[StreamHandlerFactory]: ...
+
+
+def cast_columns(table: pa.Table, changes: Mapping[str, str]) -> pa.Table:
+    for col_name, target_type in changes.items():
+        assert col_name in table.column_names
+        table = table.set_column(
+            table.column_names.index(col_name),
+            col_name,
+            table[col_name].cast(pa.type_for_alias(target_type)),
+        )
+
+    return table
+
+
+def arrow_chunks(read_stream: BqReadStreamData, min_chunk_size: int) -> Iterator[pa.Table]:
+    record_batches = []
+    for page in read_stream.pages:
+        record_batches.append(page.to_arrow())
+        total_rows = sum(batch.num_rows for batch in record_batches)
+        if total_rows >= min_chunk_size:
+            yield pa.Table.from_batches(record_batches)
+            record_batches = []
+    if record_batches:
+        yield pa.Table.from_batches(record_batches)

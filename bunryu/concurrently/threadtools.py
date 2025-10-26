@@ -109,7 +109,7 @@ class TaskGroup:  # Like Trio nursery or AnyIO task group
 
     def start_soon[**P](self, target: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None:
         # checkpoint()  # No checkpoint here, intentionally
-        task, _ = _to_thread(scope=None, pool=self._thread_pool, context=self._context)(target)(*args, **kwargs)
+        task, _ = _to_thread(scope=None, pool=self._thread_pool, context=self._context.copy())(target)(*args, **kwargs)
         task.add_done_callback(self._handle_task_completion)
         self._tasks.append(task)
 
@@ -232,6 +232,7 @@ class ThreadExecutor[T]:
     def create(cls, handler_factory: Callable[[], HandlerManager[T]], /) -> Iterator[ThreadExecutor[T]]:
         # As always, order matters: handler factory should be closed only after all the tasks are done
         with handler_factory() as handler, task_group(thread_pool=None) as tg:
+            # TODO Thread pool, in most of the cases we know the max concurrency
             yield cls(handler, tg)
 
     def __init__(self, handler: Handler[T], tg: TaskGroup) -> None:

@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mypy_boto3_ssm import SSMClient
@@ -10,15 +10,17 @@ else:
 # https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/ssm/client/get_parameter.html
 def from_ssm_param(path: str) -> str:
     import boto3
-    ssm_client: SSMClient = boto3.client('ssm')
+
+    ssm_client: SSMClient = boto3.client("ssm")
     parameter = ssm_client.get_parameter(Name=path, WithDecryption=True)
-    return parameter['Parameter']['Value']  # type: ignore
+    return parameter["Parameter"]["Value"]  # type: ignore
 
 
 # The resource name in the format "projects/*/secrets/*/versions/*" or "projects/*/locations/*/secrets/*/versions/*".
 # Usually "projects/*/secrets/*/versions/latest".
 def from_google_cloud_secret(path: str) -> str:
     from google.cloud import secretmanager_v1
+
     client = secretmanager_v1.SecretManagerServiceClient()
     request = secretmanager_v1.AccessSecretVersionRequest()
     request.name = path

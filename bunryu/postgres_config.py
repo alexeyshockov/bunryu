@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from . import _secrets
 from .config import Source, read_config
-
 
 # type Destination = StaticDestination | DynamicDestination
 
@@ -35,7 +35,7 @@ class IngestWithMerge(BaseModel):
     merge_query: str = DEFAULT_MERGE_QUERY
     """
     Jinja-templated MERGE query.
-    
+
     Template context variables:
      - `stg_table`: staging table name (identifier escaped)
      - `dest_table`: destination table name (identifier escaped)
@@ -64,32 +64,32 @@ class Destination(BaseModel):
     table: str
     db_schema: str = "public"
     conn_uri: None | str | ConnUriFromSSM | ConnUriFromGCPSecret | ConnUriFromFile = None
+    cast_columns: Mapping[str, str] = Field(default_factory=dict)
     """PostgreSQL Connection string (from PG* env vars by default)."""
-    ingest: IngestWithReplace | IngestWithMerge = Field(
-        discriminator="method", default_factory=IngestWithReplace
-    )
+    ingest: IngestWithReplace | IngestWithMerge = Field(discriminator="method", default_factory=IngestWithReplace)
 
 
-def read_transfer_config(files: Iterable[Path | str]) -> PostgresTransfer:
+def read_transfer_config(*files: Path | str) -> PostgresTransfer:
     raw_config = read_config(Path(f) for f in files)
     return PostgresTransfer(**raw_config)
 
 
 def resolve_pg_conn_string(dest: Destination) -> str:
-    import _secrets
     # Unfortunately, ADBC does not allow passing an empty connection string to libpq (in which case PQconnectdb() uses
     # PG* env vars directly), so we need to build it ourselves
     if dest.conn_uri is None:  # Use PG* env vars
         conn_params = {
             # TODO Escape values properly
-            k: v for k, v in {
+            k: v
+            for k, v in {
                 "host": os.getenv("PGHOST"),
                 "port": os.getenv("PGPORT"),
                 "user": os.getenv("PGUSER"),
                 "password": os.getenv("PGPASSWORD"),
                 "dbname": os.getenv("PGDATABASE"),
                 "options": os.getenv("PGOPTIONS"),
-            }.items() if v is not None
+            }.items()
+            if v is not None
         }
         # https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-KEYWORD-VALUE
         return " ".join(f"{k}={v}" for k, v in conn_params.items())

@@ -22,12 +22,14 @@ from .app import (
     PROGRESS_SPAN_LENGTH,
     WAIT_DEFAULT_DURATION,
     BqReadStream,
+    BqReadStreamData,
     BqRow,
     BqStreamProgressReporter,
     ThreadExecution,
     TransferProgress,
     create_bq_client,
-    prepare_bq_storage_session, BqReadStreamData, )
+    prepare_bq_storage_session,
+)
 from .progress_monitor import LoggingProgressMonitor, RichProgressMonitor
 
 try:
@@ -232,17 +234,20 @@ def run(
     config: dynamo_config.DynamoTransfer,
     row_handler_f: RowHandlerFactory,
 ) -> None:
-    table_ref = execution.prepare_source(config.source)
+    with execution:
+        table_ref = execution.prepare_source(config.source)
 
-    _ensure_dest_tables(table_ref, config)
-    bq_session = prepare_bq_storage_session(table_ref, config.source)
+        _ensure_dest_tables(table_ref, config)
+        bq_session = prepare_bq_storage_session(table_ref, config.source)
 
-    stream_handler_f = StreamHandlerFactory(row_handler_f)
+        stream_handler_f = StreamHandlerFactory(row_handler_f)
 
-    with execution.start_transfer(bq_session, stream_handler_f) as (progress, executor):
-        processing_limiter = StreamsLimiter(config, progress)
-        for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
-            executor.start(BqReadStream.create(bq_stream))
+        with execution.start_transfer(bq_session, stream_handler_f) as (progress, executor):
+            processing_limiter = StreamsLimiter(config, progress)
+            for bq_stream, _ in zip(bq_session.streams, processing_limiter, strict=False):
+                if execution.shutting_down:
+                    break
+                executor.start(BqReadStream.create(bq_stream))
 
 
 # Must be picklable, for multiprocessing (one instance per worker process)
@@ -275,7 +280,6 @@ class StreamHandlerFactory:
     # Once per worker process
     @flow.handler_manager
     def __call__(self):
-
         def handle_rows(stream_data: BqReadStreamData) -> None:
             dynamo_client = DynamoClient(boto_client, stream_data.progress_reporter)
             with self._row_handler_f(dynamo_client) as row_handler:
@@ -288,41 +292,33 @@ class StreamHandlerFactory:
 
 
 @click.command()
-@click.option("--interactive/--non-interactive",
-              default=sys.stdout.isatty())
-@click.option("--log-format",
-              default="plain",
-              type=click.Choice(["plain", "rich", "json"]))
-@click.option("--log-level",
-              default="INFO",
-              type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]))
-@click.argument("transfer_configs",
-                nargs=-1,
-                type=click.Path(exists=True, dir_okay=False))
+@click.option("--interactive/--non-interactive", default=sys.stdout.isatty())
+@click.option("--log-format", default="plain", type=click.Choice(["plain", "rich", "json"]))
+@click.option("--log-level", default="INFO", type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]))
+@click.argument("transfer_config", type=click.Path(exists=True, dir_okay=False))
+@click.argument("transfer_config_overrides", nargs=-1, type=click.Path(exists=True, dir_okay=False))
 def cli(
     interactive: bool,
     log_format: str,
     log_level: str,
-    configs: Iterable[Path | str],
+    transfer_config: Path | str,
+    transfer_config_overrides: Iterable[Path | str],
 ) -> None:
-    if not configs:
-        raise click.UsageError("At least one transfer config file must be specified")
-
-    transfer_config = dynamo_config.read_transfer_config(configs)
+    t_config = dynamo_config.read_transfer_config(transfer_config, *transfer_config_overrides)
 
     # TODO Configurable pipeline
-    row_handler_f = DefaultRowHandlerFactory(transfer_config)
+    row_handler_f = DefaultRowHandlerFactory(t_config)
 
-    progress_monitor = RichProgressMonitor() if interactive else LoggingProgressMonitor(log_format, logger)
+    pm = RichProgressMonitor() if interactive else LoggingProgressMonitor(log_format, logger)
     # exec_factory = WorkerThreadExecution if transfer_config.executor_type == "worker_thread" else ThreadExecution
     exec_factory = ThreadExecution
 
-    progress_monitor.setup_logging(log_level)
+    pm.setup_logging(log_level)
     logging.getLogger("botocore.credentials").setLevel(logging.WARNING)
     with threadtools.task_group() as tg:
         execution = exec_factory()
-        tg.start_soon(run, execution, transfer_config, row_handler_f)
-        progress_monitor.observe(execution)
+        tg.start_soon(run, execution, t_config, row_handler_f)
+        pm.observe(execution)
         tg.scope.cancel()
 
 

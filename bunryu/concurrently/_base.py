@@ -246,15 +246,14 @@ class EnteredScope:
         _deadline_tracker.add_scope(self)
 
 
-@dc.dataclass(slots=True)
+@dc.dataclass(frozen=True, slots=True)
 class CancelStack:
     _scopes: tuple[EnteredScope, ...]
     _changed: threading.Condition = dc.field(repr=False)
 
-    def __init__(self, root_scope: CancelScope) -> None:
-        super().__init__()
-        self._scopes = (EnteredScope(root_scope),)
-        self._changed = threading.Condition()
+    @classmethod
+    def create(cls, root_scope: CancelScope) -> Self:
+        return cls((EnteredScope(root_scope),), threading.Condition())
 
     def __add__(self, scope: CancelScope) -> CancelStack:
         return dc.replace(self, _scopes=(EnteredScope(scope),) + self._scopes)
@@ -316,7 +315,7 @@ class CancelScope:
         if scopes := _cancel_scopes.get():
             current_stack = scopes + scope
         else:
-            current_stack = CancelStack(scope)
+            current_stack = CancelStack.create(scope)
         scope._current_stack = current_stack
         prev_scopes_state = _cancel_scopes.set(current_stack)
         try:
