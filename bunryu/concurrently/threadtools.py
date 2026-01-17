@@ -43,7 +43,7 @@ def _run_in_thread[**P, R](fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwa
     def run_target() -> None:
         try:
             result = fn(*args, **kwargs)
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:  # noqa: BLE001  # noqa: S5754
             future.set_exception(exc)
         else:
             future.set_result(result)
@@ -239,6 +239,7 @@ class ThreadExecutor[T]:
         self._handler = handler
         self._tg = tg
 
+    # TODO Rename to "process_soon"
     def start(self, item: T, /) -> None:
         self._tg.start_soon(self._handler, item)
 

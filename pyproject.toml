@@ -1,8 +1,8 @@
 [project]
 name = "bunryu"
-description = "BigQuery data transfers"
+description = "Concurrency and BigQuery data transfer tools"
 requires-python = ">=3.12,<4.0"
-dynamic = ["version"]
+version = "0.1.0"
 dependencies = [
     "google-cloud-bigquery ~=3.33",
     "google-cloud-bigquery-storage[fastavro] ~=2.30",
@@ -16,12 +16,13 @@ dependencies = [
     "humanize ~=4.10",
 ]
 
-[build-system]  # See also https://docs.astral.sh/uv/guides/package/
-requires = ["hatchling ~=1.25", "hatch-vcs ~=0.5"]
-build-backend = "hatchling.build"
+[build-system]
+requires = ["uv_build>=0.9.10,<0.10.0"]
+build-backend = "uv_build"
 
-[tool.hatch.version]
-source = "vcs"
+[tool.uv]
+build-backend.module-root = ""  # Flat layout
+build-backend.module-name = "bunryu"
 
 [project.scripts]
 bq2dynamo = "bunryu.dynamo:cli"
@@ -55,7 +56,7 @@ app = [ # Standalone app, TUI
     "python-json-logger ~=4.0",
 ]
 tests = [
-    "pytest ~=8.1",
+    "pytest ~=9.0",
     "pytest-xdist",
     "setproctitle",  # For pytest-xdist, to have descriptive process names
 ]

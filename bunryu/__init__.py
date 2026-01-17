@@ -7,8 +7,7 @@ from .concurrently import threadtools, workertools
 try:
     __version__ = version("bunryu")
 except PackageNotFoundError:
-    # https://packaging.python.org/en/latest/specifications/version-specifiers/#developmental-releases
-    __version__ = "0.0.0.dev1"
+    __version__ = "dev"
 
 
 __all__ = ["__version__", "concurrently", "threadtools", "workertools"]
