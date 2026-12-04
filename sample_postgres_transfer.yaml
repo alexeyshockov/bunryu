@@ -1,0 +1,8 @@
+transfer:
+  destination:
+    table: gcp_accounts
+  source:
+    project: gcp-test
+    # language=bigquery
+    query: |
+      SELECT * FROM crm.accounts WHERE created_at > '2020-01-01T00:00:00'

@@ -1,20 +1,142 @@
 [project]
-name = "bq2dynamo"
+name = "bunryu"
+description = "Concurrency and BigQuery data transfer tools"
+requires-python = ">=3.12,<4.0"
 version = "0.1.0"
-description = "BigQuery to DynamoDB data transfer"
-requires-python = ">=3.13"
 dependencies = [
-    "boto3 ~=1.38",
     "google-cloud-bigquery ~=3.33",
-    "tenacity ~=9.1",
-    "pydantic ~=2.11",
+    "google-cloud-bigquery-storage[fastavro] ~=2.30",
+    "pydantic ~=2.10",
     "pyyaml ~=6.0",
-    "msgpack ~=1.1",
-    "pybase64 ~=1.4",
-
+    "jinja2 ~=3.1",
+    "setproctitle",  # To have descriptive (worker) process names
     "click ~=8.2",
+    "rich ~=14.1",
     "rich-click ~=1.8",
+    "humanize ~=4.10",
+]
 
+[build-system]
+requires = ["uv_build>=0.9.10,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+build-backend.module-root = ""  # Flat layout
+build-backend.module-name = "bunryu"
+
+[project.scripts]
+bq2dynamo = "bunryu.dynamo:cli"
+bq2postgres = "bunryu.postgres:cli"
+
+[project.optional-dependencies]
+dynamo = [
+    "boto3 ~=1.38",
+    "tenacity >=8.2,<10.0",
+]
+postgres = [
+    "pyarrow >=20.0",
+    "adbc-driver-postgresql ~=1.7",
+#    "psycopg[pool] ~=3.2",  # Query builder
+#    "pgvector",
+]
+aws = [
+    "boto3 ~=1.38",  # SSM Parameter Store
+]
+gcp = [
+    "google-cloud-secret-manager ~=2.16",  # Secret Manager
+]
+
+[dependency-groups]
+dev = [
     "icecream",
-    "boto3-stubs-lite[dynamodb]",
+    "boto3-stubs-lite[dynamodb,ssm]",
+]
+app = [ # Standalone app, TUI
+    "python-dotenv ~=1.0",
+    "python-json-logger ~=4.0",
+]
+tests = [
+    "pytest ~=9.0",
+    "pytest-xdist",
+    "setproctitle",  # For pytest-xdist, to have descriptive process names
+]
+unit-tests = [
+    "pytest-mock ~=3.14",
+    "pytest-cov ~=7.0",
+    "coverage[toml] ~=7.6",
+]
+integration-tests = [
+    "testcontainers[google,localstack] ~=4.10",
+]
+
+[tool.pyright]
+include = ["bunryu"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = [
+    "tests",
+]
+python_files = [
+    "*.py",
+]
+
+[tool.ruff]
+line-length = 120
+format.docstring-code-format = true
+
+[tool.ruff.lint]
+pyupgrade.keep-runtime-typing = true
+pydocstyle.convention = "google"
+# For the reference, check https://docs.astral.sh/ruff/rules/
+select = [
+    "F",  # pyflakes
+    "E", "W",  # pycodestyle
+    "I",  # isort
+    "Q",  # flake8-quotes
+    "UP",  # pyupgrade
+    "YTT",  # flake8-2020
+    "ASYNC",  # flake8-async
+    "S",  # flake8-bandit
+    "BLE",  # flake8-blind-except
+    "B",  # flake8-bugbear
+    "A",  # flake8-builtins
+    "C4",  # flake8-comprehensions
+    "DTZ",  # flake8-datetimez
+    "T10",  # flake8-debugger
+    "EXE",  # flake8-executable
+    "FA",  # flake8-future-annotations
+    # XXX Causes warning https://github.com/astral-sh/ruff/issues/8272
+    "ISC",  # flake8-implicit-str-concat
+    "G",  # flake8-logging-format
+    "INP",  # flake8-no-pep420
+    "PIE",  # flake8-pie
+    "T20",  # flake8-print
+    "PT",  # flake8-pytest-style
+    # The rest of RET rules don't improve code and may even worsen readability
+    "RET501", "RET502", "RET503",  # flake8-return
+    "SLOT",  # flake8-slots
+    "SIM",  # flake8-simplify
+    "TID",  # flake8-tidy-imports
+    "PTH",  # flake8-use-pathlib
+#    "FIX",  # flake8-fixme
+    "PGH",  # pygrep-hooks
+    "PL",  # Pylint
+    "TRY",  # tryceratops
+    "PERF",  # Perflint
+    "LOG",  # flake8-logging
+    "RUF",  # Ruff-specific
+]
+
+ignore = [
+    "C408",  # Unnecessary `dict()` call (rewrite as a literal)
+    "RUF022",  # `__all__` is not sorted
+    "PERF203",  # Enforced for Python versions prior to 3.11, which introduced "zero-cost" exception handling
+#    "TID252",  # Prefer absolute imports over relative imports from parent modules
+    "S101",  # Use of `assert` detected
+    "SIM105",  # Use `contextlib.suppress(GeneratorExit)` instead of `try`-`except`-`pass`
+    "SIM117",  # Use a single `with` statement with multiple contexts instead of nested `with` statements
+    # Too many false positives
+    "TRY003",  # Avoid specifying long messages outside the exception class
+    "TRY400",  # Use `logging.exception` instead of `logging.error`
 ]
