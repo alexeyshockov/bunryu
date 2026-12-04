@@ -100,7 +100,7 @@ def open_signal_receiver(*signals: int) -> Iterator[Iterable[int]]:
     received = deque()
     original_handlers = {}
 
-    def handler(signum, frame):
+    def handler(signum, _):
         received.append(signum)
 
     def receiver():
@@ -256,7 +256,7 @@ class CancelStack:
         return cls((EnteredScope(root_scope),), threading.Condition())
 
     def __add__(self, scope: CancelScope) -> CancelStack:
-        return dc.replace(self, _scopes=(EnteredScope(scope),) + self._scopes)
+        return dc.replace(self, _scopes=(EnteredScope(scope),) + self._scopes)  # noqa: S5886
 
     def notify_changed(self) -> None:
         with self._changed:
@@ -395,7 +395,7 @@ def ensure_tasks_completion(tg_scope: CancelScope, tg_tasks: Iterable[Future[Any
             raise errors from None
         else:
             raise
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: S5754
         tg_scope.cancel()
         _, errors = exc_groups(exc, *wait_tasks())
         assert errors

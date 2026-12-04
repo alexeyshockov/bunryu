@@ -36,6 +36,7 @@ __all__ = [
 CREATE_NEW_SCOPE = object()
 COPY_CURRENT_CONTEXT = object()
 
+
 default_thread_pool = ThreadPoolExecutor()
 
 
@@ -138,7 +139,7 @@ def channel() -> tuple[SendChannel[Any], ReceiveChannel[Any]]:
 
 @dc.dataclass(slots=True)
 class ChannelState[T]:
-    buffer: deque[T]  # Thread-safe
+    buffer: deque[T]
     open_send_channels: int
     open_receive_channels: int
     not_empty: threading.Condition
